@@ -1,3 +1,4 @@
+#include "guest.h"
 #include "image.h"
 #include <assert.h>
 #include <stdio.h>
@@ -38,5 +39,9 @@ int main(void) {
     put(file + 0x400, 2);
     assert(map_retail(file, n, ram, &info));
     assert(ram[0] == 42 && info.entry == 123);
+    memset(ram, 0xa5, RAM_BYTES);
+    assert(guest_test(ram) == 0);
+    for (unsigned i = 0; i < RAM_BYTES; ++i) assert(ram[i] == 0xa5);
+    puts("PASS: RAM aliases, 40 translated cases and RAM restoration");
     puts("PASS: mapping, BSS, truncation, bounds, entry permissions");
 }

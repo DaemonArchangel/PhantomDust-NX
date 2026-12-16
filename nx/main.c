@@ -1,3 +1,4 @@
+#include "guest.h"
 #include <switch.h>
 #include <switch/crypto/sha256.h>
 #include <stdio.h>
@@ -44,6 +45,12 @@ static const char *probe(void) {
                (unsigned long long)(elapsed / 1000));
         if (info.entry != 0x145b19) error = "Unexpected entry point";
     }
+    if (!error) {
+        REPORT("Starting synthetic guest tests\n");
+        int result = guest_test(ram);
+        REPORT("Guest result %d (0 = 40/40 plus RAM checks)\n", result);
+        if (result) error = "FAIL - guest test";
+    }
 done:
     free(ram);
     free(file);
@@ -59,10 +66,10 @@ int main(void) {
     mkdir(ROOT, 0777);
     logfile = fopen(ROOT "/probe.log", "w");
     if (!logfile) puts("Cannot write probe.log");
-    REPORT("PhantomDust-NX M0 | Retail image test | No game execution\n");
+    REPORT("PhantomDust-NX M1 | Synthetic execution | No game execution\n");
     consoleUpdate(NULL);
     const char *error = probe();
-    REPORT("%s\n", error ? error : "PASS - retail image mapped");
+    REPORT("%s\n", error ? error : "PASS - retail image mapped and synthetic tests passed");
     if (logfile) fclose(logfile);
     puts("Press + to exit");
     while (appletMainLoop()) {
