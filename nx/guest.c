@@ -29,8 +29,15 @@ static int exercise(void) {
         {5, 7, 11}, {0, 0, 0}, {UINT32_MAX, 32, 1}, {0x80000000, 63, 9},
         {0x7fffffff, 255, 2}, {123456, 1, 42}, {8, 3, 4}, {1, 31, 0}
     };
-    for (unsigned i = 0; i < sizeof vectors / sizeof *vectors; ++i) {
-        uint32_t a = vectors[i][0], b = vectors[i][1], c = vectors[i][2];
+    uint32_t seed = 0x4d530046;
+    for (unsigned i = 0; i < 4104; ++i) {
+        unsigned idx = i % (sizeof vectors / sizeof *vectors);
+        uint32_t a = vectors[idx][0], b = vectors[idx][1], c = vectors[idx][2];
+        if (i >= 8) {
+            a = seed = seed * 1664525u + 1013904223u;
+            b = seed = seed * 1664525u + 1013904223u;
+            c = seed = seed * 1664525u + 1013904223u;
+        }
         uint32_t bits = ~(a & b);
         uint32_t expected[] = {a+b+c, (a-b)*3u, a << (b & 31),
             (int32_t)a < (int32_t)b ? a : b, bits*bits};

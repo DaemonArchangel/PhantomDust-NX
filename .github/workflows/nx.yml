@@ -1,4 +1,4 @@
-name: Switch image probe
+name: Switch retail startup probe
 on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
@@ -18,7 +18,7 @@ jobs:
       - run: make -C nx && test -s nx/build/PhantomDust-NX.nro
       - uses: actions/upload-artifact@v4
         with:
-          name: PhantomDust-NX-M1
+          name: PhantomDust-NX-M2
           path: |
             nx/build/PhantomDust-NX.nro
             nx/build/PhantomDust-NX.elf

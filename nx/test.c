@@ -1,3 +1,4 @@
+#include "boot.h"
 #include "guest.h"
 #include "image.h"
 #include <assert.h>
@@ -21,6 +22,8 @@ int main(void) {
     assert(!map_retail(file, n, ram, &info));
     assert(info.entry == 0x11000 && info.sections == 1);
     assert(!memcmp(ram + XBE_BASE, file, n));
+    assert(boot_fixture(ram, &info) == 0);
+    assert(boot_probe(ram, &info, NULL, 0) == 1); // no import table or TLS
     put(file + 0x410, 2);
     assert(!map_retail(file, n, ram, &info));
     assert(ram[0x11001] == 0x8b && ram[0x11002] == 0);
@@ -42,6 +45,6 @@ int main(void) {
     memset(ram, 0xa5, RAM_BYTES);
     assert(guest_test(ram) == 0);
     for (unsigned i = 0; i < RAM_BYTES; ++i) assert(ram[i] == 0xa5);
-    puts("PASS: RAM aliases, 40 translated cases and RAM restoration");
+    puts("PASS: RAM aliases, 20520 translated cases and RAM restoration");
     puts("PASS: mapping, BSS, truncation, bounds, entry permissions");
 }

@@ -1,3 +1,4 @@
+#include "boot.h"
 #include "guest.h"
 #include <switch.h>
 #include <switch/crypto/sha256.h>
@@ -48,8 +49,20 @@ static const char *probe(void) {
     if (!error) {
         REPORT("Starting synthetic guest tests\n");
         int result = guest_test(ram);
-        REPORT("Guest result %d (0 = 40/40 plus RAM checks)\n", result);
-        if (result) error = "FAIL - guest test";
+        REPORT("Guest result %d (0 = 20520/20520 plus RAM checks)\n", result);
+        int failures = result != 0;
+        for (int warm = 0; warm < 2; ++warm) {
+            REPORT("Starting %s cache run\n", warm ? "warm" : "cold");
+            consoleUpdate(NULL);
+            const char *failure = map_retail(file, n, ram, &info);
+            u64 tick = armGetSystemTick();
+            int status = failure ? -1 : boot_probe(ram, &info, logfile, warm);
+            REPORT("Checkpoint %s result=%d elapsed=%llu us (includes logging)\n",
+                   warm ? "warm" : "cold", status,
+                   (unsigned long long)(armTicksToNs(armGetSystemTick()-tick)/1000));
+            failures += status != 0;
+        }
+        if (failures) error = "Divergence - see probe.log";
     }
 done:
     free(ram);
@@ -66,10 +79,10 @@ int main(void) {
     mkdir(ROOT, 0777);
     logfile = fopen(ROOT "/probe.log", "w");
     if (!logfile) puts("Cannot write probe.log");
-    REPORT("PhantomDust-NX M1 | Synthetic execution | No game execution\n");
+    REPORT("PhantomDust-NX M2 | Retail startup | Cold + warm cache\n");
     consoleUpdate(NULL);
     const char *error = probe();
-    REPORT("%s\n", error ? error : "PASS - retail image mapped and synthetic tests passed");
+    REPORT("%s\n", error ? error : "PASS - both paths matched host through IoCreateDevice");
     if (logfile) fclose(logfile);
     puts("Press + to exit");
     while (appletMainLoop()) {
