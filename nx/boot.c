@@ -1,13 +1,19 @@
 // Diagnostic x86 subset for the retail startup path. No host code generation,
 // native guest pointers, filesystem calls, or implicit success for unknown APIs.
 #include "boot.h"
+#include "gpu.h"
 #include "guest.h"
+#include "ohci.h"
+#include "pushbuf.h"
 #include <math.h>
 #include <stdbool.h>
 typedef uint32_t U;
 enum { A, C, D, B, SP, BP, SI, DI, FS = 0x4000, STACK = 0xf7fff0, TLS = 0x770000 };
 typedef struct {
     uint8_t *m;
+    OhciRegs usb[2];
+    GpuRegs gpu;
+    U dma_alloc[32], dma_size[32], dma_count;
     U r[8], pc, start, end, thunk, imports, thread, context, calls, steps;
     char links[26][128];
     U active;
@@ -29,11 +35,65 @@ typedef struct {
     } while (0)
 #define R(a) read_guest(p, (a))
 static U read_guest(Cpu *p, U a) {
+    if (gpu_contains(a)) {
+        U value = 0;
+        if (!gpu_read32(&p->gpu, a & ~3u, &value))
+            p->stop = "GPU read";
+        return value >> ((a & 3) * 8);
+    }
+    unsigned hc, ofs;
+    if (ohci_decode(a, &hc, &ofs)) {
+        U v = 0;
+        if (!ohci_read32(&p->usb[hc], ofs, &v))
+            p->stop = "OHCI read";
+        return v;
+    }
     if (a - 0x80010000u < 4096)
         return ram_read32(p->m, 0x752000 + (a & 4095));
+    if (a >= RAM_BYTES && a - 0x80000000u >= RAM_BYTES) {
+        p->stop = "unmapped direct read";
+        return 0;
+    }
     return ram_read32(p->m, a);
 }
-#define W(a, v) ram_write32(p->m, (a), (v))
+static void write_guest(Cpu *p, U a, U v) {
+    if (gpu_contains(a)) {
+        if (a == 0xfd800040u && !p->gpu.regs[0x800044 / 4] && !p->gpu.submit_address) {
+            for (U i = 0; i < p->dma_count; i++)
+                if (v == p->dma_alloc[i] && p->dma_size[i] >= 4096) {
+                    p->gpu.regs[0x800044 / 4] = v;
+                    LOG("DMA ring initialized at %08x capacity=%x (empty)\n", v, p->dma_size[i]);
+                    break;
+                }
+        }
+        if (!gpu_write32(&p->gpu, a, v))
+            p->stop = p->gpu.submit_address ? "pending GPU submission" : "invalid GPU write";
+        return;
+    }
+    unsigned hc, ofs;
+    if (ohci_decode(a, &hc, &ofs)) {
+        if (!ohci_write32(&p->usb[hc], ofs, v))
+            p->stop = "OHCI write or transfer";
+    } else if (a >= RAM_BYTES && a - 0x80000000u >= RAM_BYTES) {
+        p->stop = "unmapped direct write";
+    } else
+        ram_write32(p->m, a, v);
+}
+#define W(a, v) write_guest(p, (a), (v))
+static void write_byte(Cpu *p, U a, U v) {
+    unsigned hc, ofs;
+    if (gpu_contains(a)) {
+        if (!gpu_write8(&p->gpu, a, (uint8_t)v)) {
+            LOG("GPU byte write addr=%08x\n", a);
+            p->stop = "partial MMIO write";
+        }
+    } else if (ohci_decode(a, &hc, &ofs))
+        p->stop = "OHCI byte write";
+    else if (a >= RAM_BYTES && a - 0x80000000u >= RAM_BYTES)
+        p->stop = "unmapped byte write";
+    else
+        p->m[a & (RAM_BYTES - 1)] = (uint8_t)v;
+}
 static bool inside(Cpu *p, U a, U n) { return a >= XBE_BASE && a <= p->end && n <= p->end - a; }
 static bool code(Cpu *p, U a) {
     U table = R(XBE_BASE + 0x120);
@@ -146,9 +206,126 @@ static void kernel(Cpu *p, U ordinal) {
     if (!p->seen[ordinal]++)
         LOG("Kernel #%u at %08x arg0=%08x\n", ordinal, p->start, arg);
     switch (ordinal) {
-    case 65:
-        p->stop = "IoCreateDevice (M2 boundary)";
+    case 2: {
+        U opt = R(sp + 4), param = R(sp + 8), out = R(sp + 12), val = 0;
+        LOG("AV option %x param=%x\n", opt, param);
+        switch (opt) {
+        case 1:
+            val = R(0x7500c4);
+            break;
+        case 2:
+            W(0x7500c4, param);
+            break;
+        case 6:
+            val = 0x400104;
+            break;
+        case 8:
+            val = 4;
+            break;
+        case 9:
+        case 14:
+            val = 0x57;
+            break;
+        case 10:
+        case 11:
+        case 12:
+        case 13:
+            break;
+        default:
+            p->stop = "AV option";
+            return;
+        }
+        if (out) {
+            if (out > RAM_BYTES - 4) {
+                p->stop = "AV output";
+                return;
+            }
+            W(out, val);
+        }
+        p->r[SP] += 12;
+        break;
+    }
+    case 3:
+        LOG("Display mode=%08x format=%08x pitch=%u fb=%08x\n", R(sp + 8), R(sp + 12), R(sp + 16),
+            R(sp + 20));
+        p->r[SP] += 20;
+        break;
+    case 99: // deterministic wait, no asynchronous callback delivery
+        if (R(sp + 4) > 1 || !R(sp + 8)) {
+            p->stop = "delay args";
+            return;
+        }
+        p->r[SP] += 8;
+        break;
+    case 151:
+        p->r[SP] += 0;
+        break;
+    case 46: { // virtual PCI configuration space, one GPU function
+        U slot = R(sp + 4), reg = R(sp + 8), buf = R(sp + 12), len = R(sp + 16), write = R(sp + 20);
+        if (arg != 1 || slot != 0 || reg != 0x4c || len != 4 || buf > RAM_BYTES - 4 || write > 1) {
+            p->stop = "PCI config request";
+            return;
+        }
+        if (write)
+            W(0x7500c0, R(buf));
+        else
+            W(buf, R(0x7500c0));
+        p->r[SP] += 20;
+        break;
+    }
+    case 44: {
+        U out = R(sp + 4);
+        if (out >= RAM_BYTES) {
+            p->stop = "IRQL output";
+            return;
+        }
+        if (out)
+            p->m[out] = arg & 255;
+        p->r[A] = arg;
+        p->r[SP] += 8;
         return;
+    }
+    case 109: {
+        if ((arg & (RAM_BYTES - 1)) > RAM_BYTES - 44 ||
+            (arg >= RAM_BYTES && arg - 0x80000000u >= RAM_BYTES)) {
+            p->stop = "interrupt object";
+            return;
+        }
+        memset(p->m + (arg & (RAM_BYTES - 1)), 0, 44);
+        W(arg, R(sp + 4));
+        W(arg + 4, R(sp + 8));
+        W(arg + 8, R(sp + 12));
+        p->r[SP] += 24;
+        break;
+    }
+    case 98: // Record registration, do not dispatch interrupts in this runner.
+        if ((arg & (RAM_BYTES - 1)) > RAM_BYTES - 44 || !code(p, R(arg))) {
+            p->stop = "interrupt callback";
+            return;
+        }
+        p->r[A] = 1;
+        p->r[SP] += 4;
+        return;
+    case 65: { // IoCreateDevice: guest-resident 32-bit object and extension
+        U ext = R(sp + 4), type = R(sp + 12), out = R(sp + 20);
+        if (!out || out > RAM_BYTES - 4 || ext > 0x100000 ||
+            p->heap > 0x3c00000 - 0x38 - ext - 4095) {
+            p->stop = "device allocation bounds";
+            return;
+        }
+        U object = p->heap;
+        p->heap += (ext + 0x38 + 4095) & ~4095u;
+        memset(p->m + object, 0, ext + 0x38);
+        W(object, 0x00380000);
+        W(object + 4, 1);
+        W(object + 8, arg);
+        W(object + 0x18, ext ? object + 0x38 : 0);
+        W(object + 0x1c, 0x100 | (type & 255));
+        W(out, object);
+        LOG("Device object=%08x ext=%x type=%x\n", object, ext, type);
+        p->r[SP] += 20;
+        break;
+    }
     case 255: // PsCreateSystemThreadEx, one inline startup thread
         if (p->thread || arg < 0x780000 || arg > STACK || !code(p, R(sp + 36)) ||
             !code(p, R(sp + 20)) || R(sp + 28)) {
@@ -448,6 +625,57 @@ static void kernel(Cpu *p, U ordinal) {
         if (ordinal != 103)
             p->m[FS + 0x24] = ordinal == 129 ? 2 : p->r[C] & 255;
         return;
+    case 175: // RAM is always resident within this diagnostic
+        if (arg >= RAM_BYTES || R(sp + 4) > RAM_BYTES - arg || R(sp + 8) > 1) {
+            p->stop = "buffer lock range";
+            return;
+        }
+        p->r[SP] += 8;
+        break;
+    case 173:
+        if (arg >= RAM_BYTES && arg - 0x80000000u >= RAM_BYTES) {
+            p->stop = "physical address range";
+            return;
+        }
+        p->r[A] = arg & (RAM_BYTES - 1);
+        p->r[SP] += 4;
+        return;
+    case 168: {
+        U size = arg == UINT32_MAX ? 0x100000 : arg, out = R(sp + 4);
+        if (size > 0x200000 || out > RAM_BYTES - 4) {
+            p->stop = "GPU instance memory";
+            return;
+        }
+        if (out)
+            W(out, 0);
+        p->r[A] = 0x84000000 - size;
+        p->r[SP] += 8;
+        return;
+    }
+    case 166: {
+        U low = R(sp + 4), high = R(sp + 8), align = R(sp + 12);
+        if (!align)
+            align = 4096;
+        if (align & (align - 1) || align > 0x100000 || !arg || arg > 0x3c00000 - p->heap) {
+            p->stop = "contiguous allocation";
+            return;
+        }
+        U base = (p->heap + align - 1) & ~(align - 1);
+        if (base < low || base > high || arg - 1 > high - base || arg > 0x3c00000 - base) {
+            p->r[A] = 0;
+            p->r[SP] += 20;
+            return;
+        }
+        LOG("Contiguous allocation base=%08x bytes=%x\n", base, arg);
+        if (p->dma_count < 32) {
+            p->dma_alloc[p->dma_count] = base;
+            p->dma_size[p->dma_count++] = arg;
+        }
+        p->heap = (base + arg + 4095) & ~4095u;
+        p->r[A] = base;
+        p->r[SP] += 20;
+        return;
+    }
     case 14:
     case 15:
     case 165:
@@ -486,43 +714,53 @@ static void kernel(Cpu *p, U ordinal) {
         break;
     }
     case 107: // KeInitializeDpc
-        if (!inside(p, arg, 32)) {
+        if ((arg & (RAM_BYTES - 1)) > RAM_BYTES - 32 ||
+            (arg >= RAM_BYTES && arg - 0x80000000u >= RAM_BYTES)) {
             p->stop = "DPC range";
             return;
         }
-        memset(p->m + arg, 0, 32);
+        memset(p->m + (arg & (RAM_BYTES - 1)), 0, 32);
         W(arg, 0x13);
         W(arg + 12, R(sp + 4));
         W(arg + 16, R(sp + 8));
         p->r[SP] += 8;
         break;
     case 149: // KeSetTimer: record deadline and DPC without firing it
-        if (!inside(p, arg, 40) || p->m[arg + 3]) {
+        if ((arg & (RAM_BYTES - 1)) > RAM_BYTES - 40 || p->m[(arg + 3) & (RAM_BYTES - 1)]) {
             p->stop = "timer rearm";
             return;
         }
-        p->m[arg + 3] = 1;
+        p->m[(arg + 3) & (RAM_BYTES - 1)] = 1;
         W(arg + 16, R(sp + 4));
         W(arg + 20, R(sp + 8));
         W(arg + 32, R(sp + 12));
         p->r[SP] += 12;
         break;
     case 113: // KeInitializeTimerEx, no asynchronous delivery
-        if (!inside(p, arg, 40)) {
+        if ((arg & (RAM_BYTES - 1)) > RAM_BYTES - 40 ||
+            (arg >= RAM_BYTES && arg - 0x80000000u >= RAM_BYTES)) {
             p->stop = "timer range";
             return;
         }
-        memset(p->m + arg, 0, 40);
+        memset(p->m + (arg & (RAM_BYTES - 1)), 0, 40);
         W(arg, 0x280008 | (R(sp + 4) & 1));
         p->r[SP] += 4;
         break;
     case 24: // ExQueryNonVolatileSetting: default power settings
-        if ((arg != 17 && arg != 10) || R(sp + 12) < 4) {
+        if (arg == 0x103) {
+            LOG("Factory settings query %x\n", arg);
+            p->r[A] = 0xc0000034;
+            p->r[SP] += 20;
+            return;
+        }
+        if ((arg != 17 && arg != 10 && arg != 7 && arg != 8 && arg != 9 && arg != 18 && arg != 0) ||
+            R(sp + 12) < 4) {
             p->stop = "unknown setting";
             return;
         }
-        W(R(sp + 4), 4);
-        W(R(sp + 8), arg == 10 ? 1 : 0);
+        if (R(sp + 4))
+            W(R(sp + 4), 4);
+        W(R(sp + 8), (arg == 10 || arg == 7 || arg == 18) ? 1 : 0);
         if (R(sp + 16))
             W(R(sp + 16), 4);
         p->r[SP] += 16;
@@ -737,8 +975,15 @@ static void step(Cpu *p) {
         p->pc++;
         op = 0x300 + byte(p);
     }
+    if (op >= 0x2b8 && op <= 0x2bf) {
+        r[op & 7] = (r[op & 7] & 0xffff0000) | (R(p->pc) & 65535);
+        p->pc += 2;
+        return;
+    }
     if (op == 0x0f)
         op = 0x100 + byte(p);
+    else if (op == 0x20f)
+        op = 0x400 + byte(p);
     if ((op >= 0x70 && op <= 0x7f) || (op >= 0x180 && op <= 0x18f)) {
         U disp = op < 256 ? sx(byte(p)) : word(p);
         if (branch(p, op))
@@ -753,6 +998,13 @@ static void step(Cpu *p) {
         W(r[DI], (R(r[DI]) & 0xffff0000) | (r[A] & 65535));
         r[DI] += 2;
         return;
+    case 0xee:
+        if ((r[D] & 65535) != 0x80c0) {
+            p->stop = "port output";
+            return;
+        }
+        LOG("GPU port output %04x=%02x\n", r[D] & 65535, r[A] & 255);
+        return;
     case 0xab:
         W(r[DI], r[A]);
         r[DI] += 4;
@@ -766,6 +1018,13 @@ static void step(Cpu *p) {
     case 0x9b:
     case 0x90:
         return;
+    case 0x1ae:
+        if (byte(p) == 0xf8)
+            return;
+        p->stop = "SSE fence group";
+        return;
+    case 0x109:
+        return; // guest WBINVD: RAM and modeled registers are coherent
     case 0x131: {
         uint64_t ticks = (uint64_t)p->steps * 0x2bb5c755 / 1000000;
         r[A] = (U)ticks;
@@ -782,10 +1041,18 @@ static void step(Cpu *p) {
         push(p, sx(byte(p)));
         return;
     case 0xa2:
-        p->m[(seg + word(p)) & (RAM_BYTES - 1)] = r[A] & 255;
+        write_byte(p, seg + word(p), r[A]);
         return;
     case 0xa0:
         set8(r, A, R(seg + word(p)));
+        return;
+    case 0x2a3: {
+        U addr = seg + word(p);
+        W(addr, (R(addr) & 0xffff0000) | (r[A] & 65535));
+        return;
+    }
+    case 0x2a1:
+        r[A] = (r[A] & 0xffff0000) | (R(seg + word(p)) & 65535);
         return;
     case 0xa1:
         r[A] = R(seg + word(p));
@@ -873,11 +1140,13 @@ static void step(Cpu *p) {
     }
     U m = byte(p), mod = m >> 6, reg = (m >> 3) & 7, rm = m & 7;
     U addr = mod == 3 ? 0 : address(p, mod, rm) + seg;
-    if (mod != 3 && op != 0x8d && addr >= RAM_BYTES && addr - 0x80000000u >= RAM_BYTES) {
+    unsigned hc, ofs;
+    if (mod != 3 && op != 0x8d && addr >= RAM_BYTES && addr - 0x80000000u >= RAM_BYTES &&
+        !ohci_decode(addr, &hc, &ofs) && !gpu_contains(addr)) {
         p->stop = "non-RAM operand";
         return;
     }
-    U x = mod == 3 ? r[rm] : R(addr), y = r[reg], v = x;
+    U x = mod == 3 ? r[rm] : op == 0x8d ? 0 : R(addr), y = r[reg], v = x;
     if (op == 0x157) {
         for (U i = 0; i < 4; i++)
             p->xmm[reg][i] ^= mod == 3 ? p->xmm[rm][i] : R(addr + 4 * i);
@@ -902,9 +1171,10 @@ static void step(Cpu *p) {
             r[reg] = x;
         return;
     }
-    bool small = op == 0xc0 || op == 0xd2 || op == 0x88 || op == 0x8a || op == 0x84 || op == 0x80 ||
-                 op == 0xc6 || op == 0xf6 || op == 0x1be || op == 0x1b6 ||
-                 (op < 0x40 && (op & 5) == 0) || (op >= 0x190 && op <= 0x19f);
+    bool small = op == 0xfe || op == 0xc0 || op == 0xd0 || op == 0xd2 || op == 0x88 || op == 0x8a ||
+                 op == 0x84 || op == 0x80 || op == 0xc6 || op == 0xf6 || op == 0x1be ||
+                 op == 0x1b6 || op == 0x4b6 || (op < 0x40 && (op & 5) == 0) ||
+                 (op >= 0x190 && op <= 0x19f);
     if (small && mod == 3)
         x = get8(r, rm);
     if (op < 0x40 && (op & 5) == 0) {
@@ -959,6 +1229,12 @@ static void step(Cpu *p) {
             return;
         case 0x285:
             alu(p, 4, x << 16, y << 16);
+            return;
+        case 0x201:
+            v = (x & 0xffff0000) | (alu(p, 0, x << 16, y << 16) >> 16);
+            break;
+        case 0x203:
+            r[reg] = (y & 0xffff0000) | (alu(p, 0, y << 16, x << 16) >> 16);
             return;
         case 0x239:
             alu(p, 7, x << 16, y << 16);
@@ -1101,6 +1377,9 @@ static void step(Cpu *p) {
         case 0x1bf:
             r[reg] = (U)(int16_t)x;
             return;
+        case 0x4b6:
+            r[reg] = (y & 0xffff0000) | (x & 255);
+            return;
         case 0x1b6:
             r[reg] = x & 255;
             return;
@@ -1131,10 +1410,19 @@ static void step(Cpu *p) {
             v = word(p);
             break;
         case 0xc0:
+        case 0xd0:
         case 0xd2: {
-            U bits = (op == 0xc0 ? byte(p) : r[C]) & 31;
+            U bits = (op == 0xd0 ? 1 : op == 0xc0 ? byte(p) : r[C]) & 31;
             if (!bits)
                 return;
+            if (reg == 5) {
+                v = (x & 255) >> bits;
+                p->cf = bits <= 8 && ((x >> (bits - 1)) & 1);
+                p->z = !v;
+                p->s = false;
+                p->of = (x & 128) != 0;
+                break;
+            }
             if (reg != 4) {
                 p->stop = "byte shift";
                 return;
@@ -1225,6 +1513,16 @@ static void step(Cpu *p) {
             r[A] = (int32_t)r[A] / (int32_t)x;
             return;
         }
+        case 0xfe: {
+            if (reg > 1) {
+                p->stop = "byte inc group";
+                return;
+            }
+            bool cf = p->cf;
+            v = alu(p, reg ? 5 : 0, x << 24, 1u << 24) >> 24;
+            p->cf = cf;
+            break;
+        }
         case 0xff:
             if (reg < 2) {
                 bool cf = p->cf;
@@ -1256,7 +1554,7 @@ static void step(Cpu *p) {
         if (mod == 3)
             set8(r, rm, v);
         else
-            p->m[addr & (RAM_BYTES - 1)] = (uint8_t)v;
+            write_byte(p, addr, v);
     } else if (mod == 3)
         r[rm] = v;
     else
@@ -1273,8 +1571,12 @@ int boot_probe(uint8_t *ram, const ImageInfo *image, FILE *log, int warm) {
              .budget = 1048576,
              .log = log},
         *p = &c;
+    ohci_init(&p->usb[0]);
+    ohci_init(&p->usb[1]);
     LOG("Cache profile %s\n", warm ? "warm" : "cold");
     if (prepare(p))
+        return 1;
+    if (!gpu_init(&p->gpu))
         return 1;
     LOG("Entry %08x ESP=%08x\n", p->pc, p->r[SP]);
     while (!p->stop && p->steps < 2000000) {
@@ -1308,12 +1610,28 @@ int boot_probe(uint8_t *ram, const ImageInfo *image, FILE *log, int warm) {
         total += p->seen[i];
     }
     LOG("Kernel calls=%u distinct=%u heap_end=%08x\n", total, distinct, p->heap);
-    if (!p->entered || !p->title || p->start != 0x255085 || !p->seen[65])
+    if (!p->entered || !p->title || !p->seen[65]) {
+        gpu_destroy(&p->gpu);
         return 2;
-    LOG("IoCreateDevice driver=%08x ext=%x name=%08x type=%x exclusive=%x output=%08x\n",
-        R(p->r[SP]), R(p->r[SP] + 4), R(p->r[SP] + 8), R(p->r[SP] + 12), R(p->r[SP] + 16),
-        R(p->r[SP] + 20));
-    return p->steps == (warm ? 457473u : 458844u) ? 0 : 3;
+    }
+    LOG("OHCI0 reads=%u writes=%u, OHCI1 reads=%u writes=%u\n", p->usb[0].reads, p->usb[0].writes,
+        p->usb[1].reads, p->usb[1].writes);
+    LOG("NV2A reads=%u writes=%u pending=%08x value=%08x\n", p->gpu.reads, p->gpu.writes,
+        p->gpu.submit_address, p->gpu.submit_value);
+    U get = p->gpu.regs[0x800044 / 4], put = p->gpu.submit_value;
+    PbStats stats;
+    bool parsed =
+        p->gpu.submit_address == 0xfd800040u && pb_scan(p->m, RAM_BYTES, get, put, &stats);
+    if (p->gpu.submit_address == 0xfd800040u) {
+        LOG("Pushbuffer GET=%08x PUT=%08x bytes=%u valid=%u packets=%u methods=%u noninc=%u "
+            "nops=%u draw_begin=%u channels=%x method_hash=%08x offset=%x\n",
+            get, put, put - get, parsed, stats.packets, stats.methods, stats.noninc, stats.nops,
+            stats.draws, stats.channel_mask, stats.hash, stats.failure_offset);
+    }
+    bool match = parsed && p->steps == (warm ? 543264u : 544374u) && stats.packets == 32 &&
+                 stats.methods == 128 && stats.hash == 0x54e3a8b9u && put - get == 640;
+    gpu_destroy(&p->gpu);
+    return match ? 0 : 3;
 }
 
 #ifdef NX_HOST_TEST
@@ -1329,7 +1647,8 @@ int boot_fixture(uint8_t *ram, const ImageInfo *image) {
         push(p, 5);
         push(p, 0);
         for (U j = 0; j < 32 && p->pc && !p->stop; ++j) {
-            if (!code(p, p->pc)) return -1;
+            if (!code(p, p->pc))
+                return -1;
             step(p);
         }
         if (p->pc || p->stop || p->r[SP] != STACK - 12 || p->r[A] != expected[i])

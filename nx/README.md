@@ -1,12 +1,12 @@
-# PhantomDust-NX · M2
+# PhantomDust-NX · M3
 
 Target platform is the original Switch under Horizon, at stock clocks. The
 rendering goal is 1280×720 with a 33.33 ms frame budget and the original
-30 Hz simulation. M2 interprets a bounded subset of the user-supplied retail program.
+30 Hz simulation. M3 interprets a bounded subset of the user-supplied retail program.
 
 ## Hardware check
 
-Download PhantomDust-NX-M2 from the Switch retail startup probe workflow. Put
+Download PhantomDust-NX-M3 from the Switch retail startup probe workflow. Put
 PhantomDust-NX.nro and your own extracted USA retail default.xbe together
 in `sdmc:/switch/PhantomDust-NX/`. Launch the NRO via hbmenu in full
 application mode. Press + after the result. Each launch replaces probe.log
@@ -82,3 +82,39 @@ deterministic time, a monotonic heap, partial x87/SSE and a small in-memory
 filesystem. No asynchronous timer delivery, actual controller devices,
 GPU, audio or persistent saves. Treat matching counts as a regression
 check, not a measure of emulator accuracy or gameplay performance.
+
+## M3 USB and graphics initialization
+
+M2 hardware passed both paths on the original Switch with 20,520 synthetic
+calls and exact host instruction counts. Its measured startup probe times
+were 67,173 and 66,948 us (includes logging; unrelated to frame time).
+
+M3 implements guest device objects, DMA/contiguous allocations, an OHCI model
+with empty ports and no USB transfers, and a separate 16 MiB NV2A register
+aperture. It records PCI and AV configuration in memory. It distinguishes
+initializing an empty DMA ring at a known allocation base from advancing
+PUT over real GPU commands. The latter stops execution before acknowledging
+GET or rendering. The linear pushbuffer parser validates packet bounds and
+counts methods by channel. It rejects jumps and malformed packets.
+
+| Profile | Stop instructions (host) | Kernel calls | Distinct ordinals |
+| --- | ---: | ---: | ---: |
+| Empty | 544374 | 885 | 44 |
+| Populated | 543264 | 847 | 42 |
+
+Both paths stop at PC 0x00246408 with GET 0x01668000 and PUT 0x01668280,
+640 bytes, 32 packets, 128 methods, 0 draw-begin methods and method hash
+0x54e3a8b9. A result of zero checks those host counts and the packet
+parse. The log includes GPU and OHCI access counts. There are also 17
+synthetic hardware/packet assertions shared by the host and Switch.
+The diagnostic models register storage and limited side effects, not a
+complete USB controller, NV2A, kernel or graphics backend. No commands
+are rendered, no real controller transfers run, no clock modifications.
+
+To avoid hardware round trips, run both host retail profiles with
+`make -C nx retail XBE=/absolute/path/to/default.xbe` before building
+a test NRO. Use the known USA revision; the NRO checks its SHA-256.
+The next GPU integration work is to implement object bindings, method
+dispatch, texture/vertex state and synchronization against these captured
+initialization packets. The interpreter remains a bounded diagnostic
+while the native static recompilation path needs integration.

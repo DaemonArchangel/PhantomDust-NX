@@ -1,3 +1,4 @@
+#include "hwtest.h"
 #include "boot.h"
 #include "guest.h"
 #include "image.h"
@@ -10,6 +11,8 @@ static void put(uint8_t *p, uint32_t value) {
 }
 
 int main(void) {
+    assert(hardware_test()==0);
+    puts("PASS: 17 OHCI/NV2A/packet checks");
     static uint8_t file[65536], ram[RAM_BYTES];
     FILE *fp = fopen("../xboxrecomp/tools/conformance/test.xbe", "rb");
     assert(fp);

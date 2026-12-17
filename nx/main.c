@@ -1,4 +1,5 @@
 #include "boot.h"
+#include "hwtest.h"
 #include "guest.h"
 #include <switch.h>
 #include <switch/crypto/sha256.h>
@@ -50,7 +51,9 @@ static const char *probe(void) {
         REPORT("Starting synthetic guest tests\n");
         int result = guest_test(ram);
         REPORT("Guest result %d (0 = 20520/20520 plus RAM checks)\n", result);
-        int failures = result != 0;
+        int hw = hardware_test();
+        REPORT("OHCI/NV2A/packet self-test result=%d (0 = all 17 checks passed)\n", hw);
+        int failures = (result != 0) + (hw != 0);
         for (int warm = 0; warm < 2; ++warm) {
             REPORT("Starting %s cache run\n", warm ? "warm" : "cold");
             consoleUpdate(NULL);
@@ -79,10 +82,10 @@ int main(void) {
     mkdir(ROOT, 0777);
     logfile = fopen(ROOT "/probe.log", "w");
     if (!logfile) puts("Cannot write probe.log");
-    REPORT("PhantomDust-NX M2 | Retail startup | Cold + warm cache\n");
+    REPORT("PhantomDust-NX M3 | Retail GPU submission | Cold + warm cache\n");
     consoleUpdate(NULL);
     const char *error = probe();
-    REPORT("%s\n", error ? error : "PASS - both paths matched host through IoCreateDevice");
+    REPORT("%s\n", error ? error : "PASS - both paths matched first GPU submission");
     if (logfile) fclose(logfile);
     puts("Press + to exit");
     while (appletMainLoop()) {
