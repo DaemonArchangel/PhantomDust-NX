@@ -30,8 +30,10 @@
 #include "xbox_memory_layout.h"
 #include "recomp_icall_feedback.h"
 #include <stdio.h>
+#ifdef _WIN32
 #include <mmsystem.h>
 #pragma comment(lib, "winmm.lib")
+#endif
 /* stdlib.h is load-bearing, not tidiness. Without it C89 implicit declaration
  * makes malloc return `int`, so bridge_spawn_thread truncated its heap pointer
  * to 32 bits and sign-extended it into a `struct bridge_thread_start *`. Every
@@ -1507,6 +1509,7 @@ static void bridge_HalReturnToFirmware(void)
      * dashboard, too). Start the new process first and let it wait for this one to exit (PD_RELAUNCH_PARENT), at most 3 times in a
      * row (PD_RELAUNCHES) so a title that asks for it during boot cannot loop. RECOMP_NO_RELAUNCH=1 = old behaviour (exit). A
      * window close / Alt+F4 does not come through here and still ends the process. */
+#ifdef _WIN32
     if (dash_launch && routine == 2 && !getenv("RECOMP_NO_RELAUNCH")) {
         char cnt_s[16] = "0", pid_s[32];
         int cnt;
@@ -1546,6 +1549,7 @@ static void bridge_HalReturnToFirmware(void)
         }
     }
 
+#endif
     xbox_HalReturnToFirmware(routine);
 }
 
@@ -1627,6 +1631,7 @@ static void bridge_RtlLeaveCriticalSection(void)
 /* pd-ojl follow-up: where is the vblank DPC while it holds the CPU lock for a long time? A watcher thread samples the DPC thread's
  * host RIP (offset into the exe, resolve with the link map) every 5 ms once the routine has run for more than 30 ms.
  * Only armed with RECOMP_DPC_WATCH=1. */
+#ifdef _WIN32
 static volatile LONG g_dpc_tid;
 static volatile LONGLONG g_dpc_t0;
 static DWORD WINAPI dpc_watch_thread(LPVOID u)
@@ -1668,6 +1673,11 @@ static void dpc_watch_begin(void)
     if (on) { LARGE_INTEGER q; QueryPerformanceCounter(&q); g_dpc_tid = (LONG)GetCurrentThreadId(); g_dpc_t0 = q.QuadPart; }
 }
 static void dpc_watch_end(void) { g_dpc_t0 = 0; }
+
+#else
+static void dpc_watch_begin(void) {}
+static void dpc_watch_end(void) {}
+#endif
 
 static void bridge_KeQueryPerformanceCounter(void)
 {
@@ -2925,7 +2935,9 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
         g_fs_base = tib;
     }
 
+    #ifdef _WIN32
     timeBeginPeriod(1);        /* 1 ms timer resolution: Sleep(10) was ~15.6 ms, capping vblank near 40 Hz */
+    #endif
     for (;;) {
         long long now;
         int i;

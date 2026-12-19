@@ -47,11 +47,21 @@ add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
 # without a manual re-configure. A plain GLOB is evaluated once at configure
 # time, so a newly generated file (an extra chunk, recomp_stubs_unresolved.c)
 # is silently left out of the build and shows up as unresolved externals.
-file(GLOB RECOMP_GEN_SOURCES CONFIGURE_DEPENDS "src/recomp/gen/*.c")
+set(PD_GEN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/recomp/gen" CACHE PATH "Directory of locally translated C")
+option(PD_POSIX_SMOKE "Link synthetic host smoke instead of retail translation" OFF)
+file(GLOB RECOMP_GEN_SOURCES CONFIGURE_DEPENDS "${PD_GEN_DIR}/*.c")
+if(NOT PD_POSIX_SMOKE AND NOT RECOMP_GEN_SOURCES)
+    message(FATAL_ERROR "No translated sources: run the local recompilation pipeline first")
+endif()
 
 # Core game sources
+if(WIN32)
+    set(PD_MAIN src/main.c)
+else()
+    set(PD_MAIN src/main_posix.c)
+endif()
 set(GAME_SOURCES
-    src/main.c
+    ${PD_MAIN}
     src/recomp_manual.c
     # Add game-specific sources here, e.g.:
     # src/asset_loader.c
@@ -64,10 +74,16 @@ set(GAME_SOURCES
 #   src/recomp/recomp_dispatch.h     - binary search dispatch table
 #   src/recomp/recomp_types.h        - register model, ICALL macros, MEM helpers
 
-add_executable(${PROJECT_NAME} WIN32
-    ${GAME_SOURCES}
-    ${RECOMP_GEN_SOURCES}
-)
+if(PD_POSIX_SMOKE)
+    if(WIN32)
+        message(FATAL_ERROR "PD_POSIX_SMOKE is for POSIX")
+    endif()
+    add_executable(${PROJECT_NAME} ${PD_MAIN} tests/posix_smoke.c)
+elseif(WIN32)
+    add_executable(${PROJECT_NAME} WIN32 ${GAME_SOURCES} ${RECOMP_GEN_SOURCES})
+else()
+    add_executable(${PROJECT_NAME} ${GAME_SOURCES} ${RECOMP_GEN_SOURCES})
+endif()
 
 # Link against the xboxrecomp umbrella target (all 6 runtime libraries)
 target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp)
@@ -76,10 +92,13 @@ target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp)
 target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/src/recomp
+    ${PD_GEN_DIR}
+    ${PD_GEN_DIR}/..
     ${XBOXRECOMP_DIR}/include
 )
 
 # Windows SDK libraries needed at link time
+if(WIN32)
 target_link_libraries(${PROJECT_NAME} PRIVATE
     d3d11
     dxgi
@@ -90,6 +109,11 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
     # function's symbol, i.e. to the guest function that faulted.
     dbghelp
 )
+else()
+    find_package(Threads REQUIRED)
+    find_package(SDL2 REQUIRED)
+    target_link_libraries(${PROJECT_NAME} PRIVATE Threads::Threads SDL2::SDL2 m ${CMAKE_DL_LIBS})
+endif()
 
 # MSVC-specific: large address aware, increase section limit for big generated files
 if(MSVC)

@@ -47,7 +47,7 @@ typedef void (*recomp_func_t)(void);
 
 /* ── Register state (defined in xbox_memory_layout.c) ──────── */
 
-extern uint32_t g_eax;
+extern RECOMP_TLS uint32_t g_eax;
 extern ptrdiff_t g_xbox_mem_offset;
 
 /* ── Manual function overrides ─────────────────────────────── */
@@ -257,7 +257,11 @@ void sub_0024D446(void)
  * stream, with every call within 2 ms of the previous one, more than 300000 times and it still reports busy: that
  * is ~1 s of pure spinning, far beyond any real stream drain; normal per-frame polling is spaced ~3 ms apart.
  * Then it clears the stream's state word and returns "stopped" (status 0), exactly what the experiment did. */
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "platform/win32_compat.h"
+#endif
 void sub_001BB745(void)
 {
     uint32_t self = MEM32(esp + 4), st = MEM32(esp + 8);

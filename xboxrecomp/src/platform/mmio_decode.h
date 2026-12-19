@@ -27,9 +27,10 @@
 #define MMIO_DECODE_H
 
 #include <stdint.h>
+#include <string.h>
 
-#if defined(_WIN32)
-#include <windows.h>
+#if defined(_WIN32) || (defined(__linux__) && defined(__x86_64__))
+#include "xbox_winnt.h"
 
 /* Service one register access. dev is passed straight back to the callbacks. */
 typedef uint64_t (*mmio_read_fn)(void *dev, uint32_t off, int size);
@@ -58,7 +59,7 @@ static inline int mmio_modrm_len(const uint8_t *ip, int rex_b)
     int len = 1;
 
     if (mod == 3) return 1;
-    if ((rm & 7) == 4) len += 1;                    /* SIB    */
+    if ((rm & 7) == 4) { len += 1; if (mod == 0 && (ip[1] & 7) == 5) len += 4; }                    /* SIB    */
     if (mod == 0 && (rm & 7) == 5) len += 4;        /* disp32 */
     else if (mod == 1) len += 1;
     else if (mod == 2) len += 4;
@@ -107,7 +108,13 @@ static inline int mmio_emulate(PCONTEXT ctx, uint32_t off, void *dev,
 
     op   = ip + prefix;
     size = has66 ? 2 : (rex_w ? 8 : 4);
+    if (op[0] != 0x0F && (op[1] & 0xC0) == 0xC0) return 0;
+    if (!has_rex && ((op[1] >> 3) & 7) >= 4 &&
+        (op[0] == 0x88 || op[0] == 0x8A || op[0] == 0x84 ||
+         op[0] == 0x38 || op[0] == 0x08 || op[0] == 0x20))
+        return 0; /* AH/CH/DH/BH not implemented */
 
+    if (prefix >= 14) return 0;
     switch (op[0]) {
     case 0x88: case 0x89:                            /* MOV r/m, r   (write) */
         if (op[0] == 0x88) size = 1;
@@ -117,11 +124,16 @@ static inline int mmio_emulate(PCONTEXT ctx, uint32_t off, void *dev,
         ctx->Rip += prefix + 1 + mlen;
         return 1;
 
-    case 0xC7:                                       /* MOV r/m, imm32       */
+    case 0xC7: {                                    /* MOV r/m, imm16/32 */
         mlen = mmio_modrm_len(op + 1, rex_b);
-        wr(dev, off, *(const uint32_t *)(op + 1 + mlen), size);
-        ctx->Rip += prefix + 1 + mlen + 4;
+        unsigned bytes = size == 2 ? 2 : 4;
+        uint64_t value = 0;
+        memcpy(&value, op + 1 + mlen, bytes);
+        if (size == 8) value = (uint64_t)(int64_t)(int32_t)value;
+        wr(dev, off, value, size);
+        ctx->Rip += prefix + 1 + mlen + bytes;
         return 1;
+    }
 
     case 0xC6:                                       /* MOV r/m8, imm8       */
         mlen = mmio_modrm_len(op + 1, rex_b);
@@ -185,6 +197,29 @@ static inline int mmio_emulate(PCONTEXT ctx, uint32_t off, void *dev,
         wr(dev, off, rd(dev, off, size) & *mmio_ctx_reg(ctx, reg), size);
         ctx->Rip += prefix + 1 + mlen;
         return 1;
+
+    /* GCC/Clang commonly fold guest polling and masks into immediate
+     * memory operands. Refuse group operations without implemented semantics. */
+    case 0x80: case 0x81: case 0x83: case 0xF6: case 0xF7: {
+        unsigned group = (op[1] >> 3) & 7;
+        int test = op[0] == 0xF6 || op[0] == 0xF7;
+        if (test ? group != 0 : group != 1 && group != 4 && group != 7) return 0;
+        if (op[0] == 0x80 || op[0] == 0xF6) size = 1;
+        unsigned bytes = op[0] == 0x83 || size == 1 ? 1 : size == 2 ? 2 : 4;
+        mlen = mmio_modrm_len(op + 1, rex_b);
+        uint64_t imm = 0;
+        memcpy(&imm, op + 1 + mlen, bytes);
+        if (op[0] == 0x83) imm = (uint64_t)(int64_t)(int8_t)imm;
+        else if (size == 8) imm = (uint64_t)(int64_t)(int32_t)imm;
+        uint64_t mask = size == 8 ? UINT64_MAX : (1ULL << (size * 8)) - 1;
+        uint64_t m = rd(dev, off, size) & mask;
+        imm &= mask;
+        uint64_t result = test || group == 4 ? m & imm : group == 1 ? m | imm : m - imm;
+        if (!test && group != 7) wr(dev, off, result & mask, size);
+        mmio_set_flags(ctx, result, size, !test && group == 7 && m < imm);
+        ctx->Rip += prefix + 1 + mlen + bytes;
+        return 1;
+    }
 
     case 0x0F:
         if (op[1] == 0xB6 || op[1] == 0xB7) {        /* MOVZX r32, r/m8|16   */

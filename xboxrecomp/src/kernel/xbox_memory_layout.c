@@ -21,6 +21,8 @@
 #include <setjmp.h>
 #if !defined(_WIN32)
 #include <unistd.h>   /* _exit */
+#include <sched.h>
+#define YieldProcessor() sched_yield()
 #endif
 
 /* XBE header field offsets (per xboxdevwiki.net/Xbe) */
@@ -2827,6 +2829,8 @@ void xbox_ProtectMirrorsForDebug(void)
 
 void xbox_MemoryLayoutShutdown(void)
 {
+    if (g_ac97_veh) { RemoveVectoredExceptionHandler(g_ac97_veh); g_ac97_veh = NULL; }
+    g_ac97_page = NULL;
     if (g_nv2a_ack_thread) {
         InterlockedExchange(&g_nv2a_ack_stop, 1);
         WaitForSingleObject(g_nv2a_ack_thread, 1000);

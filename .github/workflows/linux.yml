@@ -1,0 +1,52 @@
+name: POSIX native build and bulk boot tests
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    env:
+      SDL_AUDIODRIVER: dummy
+      SDL_VIDEODRIVER: dummy
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native development dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build gcc libssl-dev libsdl2-dev libepoxy-dev
+      - name: Native x86-64 fault and decoder regression
+        run: |
+          mkdir -p build-posix
+          gcc -std=gnu11 -O2 -I xboxrecomp/src/platform xboxrecomp/tests/mmio_decode/test_main.c -o build-posix/mmio
+          gcc -std=gnu11 -O2 -I xboxrecomp/src pd-game-v2/tests/posix_mmio_signal.c xboxrecomp/src/platform/win32_compat.c -pthread -lm -o build-posix/mmio-signal
+          ulimit -c 0
+          build-posix/mmio
+          build-posix/mmio-signal
+      - name: Build ELF host with synthetic guest
+        run: |
+          cmake -G Ninja -S pd-game-v2 -B build-posix/host -DCMAKE_BUILD_TYPE=Release -DPD_POSIX_SMOKE=ON
+          cmake --build build-posix/host --parallel 4
+          file build-posix/host/pd_recomp
+          readelf -h build-posix/host/pd_recomp
+          mkdir -p build-posix/game build-posix/saves
+          cp xboxrecomp/tools/conformance/test.xbe build-posix/game/default.xbe
+      - name: Bulk synthetic boot
+        run: |
+          set -o pipefail
+          timeout 45s build-posix/host/pd_recomp --game-dir build-posix/game --save-dir build-posix/saves --init-only 2>&1 | tee build-posix/init.log
+          grep -F '[BOOT] init-only: kernel and dispatch initialized' build-posix/init.log
+          timeout 45s build-posix/host/pd_recomp --game-dir build-posix/game --save-dir build-posix/saves --headless 2>&1 | tee build-posix/entry.log
+          grep -F '[SMOKE] synthetic guest entry reached' build-posix/entry.log
+      - name: Upload native diagnostic ELF and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhantomDust-POSIX-L1-synthetic
+          path: |
+            build-posix/host/pd_recomp
+            build-posix/*.log
+            build-posix/mmio
+            build-posix/mmio-signal
+          if-no-files-found: error
+          retention-days: 30

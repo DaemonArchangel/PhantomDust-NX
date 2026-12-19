@@ -12,8 +12,7 @@
 #include <string.h>
 #include "apu_xaudio2.h"
 
-/* The XAudio2 backend is Windows-only. On Linux all xa2_* functions are
- * stubbed to report inactive; real audio output via SDL2 comes later. */
+/* Windows XAudio2 and portable SDL2 share the existing mixer interface. */
 #if defined(_WIN32)
 
 #define COBJMACROS
@@ -202,12 +201,49 @@ int xa2_get_buffer_size(void)
     return XA2_BUF_SAMPLES;
 }
 
-#else /* !_WIN32 -- POSIX stubs (no audio output yet) */
+#else /* POSIX: portable SDL2 queued audio */
+#include <SDL.h>
+#define PD_AUDIO_RATE 48000
+#define PD_AUDIO_FRAMES 1024
+#define PD_AUDIO_BYTES (PD_AUDIO_FRAMES * 2 * sizeof(int16_t))
+static SDL_AudioDeviceID device;
 
-int  xa2_init(void)                                   { return 0; }
-void xa2_shutdown(void)                               {}
-int  xa2_is_active(void)                              { return 0; }
-int  xa2_submit_samples(const int16_t *s, int n)      { (void)s; (void)n; return 0; }
-int  xa2_get_buffer_size(void)                        { return 0; }
-
-#endif /* _WIN32 */
+int xa2_init(void)
+{
+    if (device) return 1;
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
+        fprintf(stderr, "[APU SDL] %s\n", SDL_GetError());
+        return 0;
+    }
+    SDL_AudioSpec want = {0};
+    want.freq = PD_AUDIO_RATE;
+    want.format = AUDIO_S16SYS;
+    want.channels = 2;
+    want.samples = PD_AUDIO_FRAMES;
+    device = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
+    if (!device) {
+        fprintf(stderr, "[APU SDL] %s\n", SDL_GetError());
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+        return 0;
+    }
+    SDL_PauseAudioDevice(device, 0);
+    return 1;
+}
+void xa2_shutdown(void)
+{
+    if (device) {
+        SDL_CloseAudioDevice(device);
+        device = 0;
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    }
+}
+int xa2_is_active(void) { return device != 0; }
+int xa2_submit_samples(const int16_t *s, int n)
+{
+    if (!device || !s || n <= 0 || n > PD_AUDIO_FRAMES) return 0;
+    /* Bounded latency: the producer can outrun the device during loading. */
+    if (SDL_GetQueuedAudioSize(device) >= 4 * PD_AUDIO_BYTES) return 0;
+    return SDL_QueueAudio(device, s, n * 2 * sizeof(*s)) == 0;
+}
+int xa2_get_buffer_size(void) { return PD_AUDIO_FRAMES; }
+#endif

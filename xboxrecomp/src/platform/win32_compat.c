@@ -24,6 +24,10 @@
 #include <stdio.h>
 #include <time.h>
 #include <signal.h>
+#if defined(__linux__) && defined(__x86_64__)
+#include <ucontext.h>
+#include <stdatomic.h>
+#endif
 #include <errno.h>
 #include <unistd.h>
 #include <sched.h>
@@ -66,6 +70,11 @@ LONGLONG InterlockedCompareExchange64(volatile LONGLONG *p, LONGLONG xchg, LONGL
 {
     __atomic_compare_exchange_n(p, &cmp, xchg, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     return cmp;
+}
+
+PVOID InterlockedExchangePointer(PVOID volatile *target, PVOID value)
+{
+    return __atomic_exchange_n(target, value, __ATOMIC_SEQ_CST);
 }
 
 PVOID InterlockedCompareExchangePointer(PVOID volatile *p, PVOID xchg, PVOID cmp)
@@ -1912,8 +1921,122 @@ VOID RaiseException(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args)
     /* TODO: on Windows this does not return; SEH dispatch unimplemented. */
 }
 
+#if defined(__linux__) && defined(__x86_64__)
+/* Only synchronous memory faults and single-step traps are translated. This
+ * is a device MMIO bridge, not Windows SEH or exception unwinding. Install
+ * handlers during startup, and remove them only after guest workers stop. */
+#define VEH_SLOTS 8
+static _Atomic(PVECTORED_EXCEPTION_HANDLER) veh[VEH_SLOTS];
+static pthread_mutex_t veh_lock = PTHREAD_MUTEX_INITIALIZER;
+static int veh_installed;
+static struct sigaction previous_segv, previous_trap;
+
+#define VEH_REGS(X) \
+    X(Rax, RAX) X(Rcx, RCX) X(Rdx, RDX) X(Rbx, RBX) \
+    X(Rsp, RSP) X(Rbp, RBP) X(Rsi, RSI) X(Rdi, RDI) \
+    X(R8, R8) X(R9, R9) X(R10, R10) X(R11, R11) \
+    X(R12, R12) X(R13, R13) X(R14, R14) X(R15, R15) \
+    X(Rip, RIP) X(EFlags, EFL)
+
+static void veh_signal(int sig, siginfo_t *info, void *opaque)
+{
+    ucontext_t *uc = opaque;
+    greg_t *g = uc->uc_mcontext.gregs;
+    CONTEXT c;
+    EXCEPTION_RECORD r = {0};
+    EXCEPTION_POINTERS ep = { &r, &c };
+#define LOAD(member, reg) c.member = (uint64_t)g[REG_##reg];
+    VEH_REGS(LOAD)
+#undef LOAD
+    r.ExceptionAddress = (void *)(uintptr_t)c.Rip;
+    if (sig == SIGSEGV) {
+        r.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+        r.NumberParameters = 2;
+        r.ExceptionInformation[0] = (g[REG_ERR] & 16) ? 8 : ((g[REG_ERR] & 2) ? 1 : 0);
+        r.ExceptionInformation[1] = (uintptr_t)info->si_addr;
+    } else if (sig == SIGTRAP && info->si_code == TRAP_TRACE) {
+        r.ExceptionCode = EXCEPTION_SINGLE_STEP;
+    }
+    if (r.ExceptionCode) {
+        for (int i = 0; i < VEH_SLOTS; ++i) {
+            PVECTORED_EXCEPTION_HANDLER fn = atomic_load_explicit(&veh[i], memory_order_acquire);
+            if (fn && fn(&ep) == EXCEPTION_CONTINUE_EXECUTION) {
+#define SAVE(member, reg) g[REG_##reg] = (greg_t)c.member;
+                VEH_REGS(SAVE)
+#undef SAVE
+                return;
+            }
+        }
+    }
+    /* Preserve normal fatal-signal behaviour for unsupported instructions
+     * and genuine memory faults. Honour an existing handler if there is one. */
+    struct sigaction *old = sig == SIGSEGV ? &previous_segv : &previous_trap;
+    if (old->sa_handler != SIG_DFL && old->sa_handler != SIG_IGN) {
+        if (old->sa_flags & SA_SIGINFO) old->sa_sigaction(sig, info, opaque);
+        else old->sa_handler(sig);
+        return;
+    }
+    struct sigaction dfl = { .sa_handler = SIG_DFL };
+    sigemptyset(&dfl.sa_mask);
+    sigaction(sig, &dfl, NULL);
+    raise(sig);
+}
+
+PVOID AddVectoredExceptionHandler(ULONG first, PVECTORED_EXCEPTION_HANDLER fn)
+{
+    if (!fn) return NULL;
+    pthread_mutex_lock(&veh_lock);
+    if (!veh_installed) {
+        struct sigaction sa = { .sa_sigaction = veh_signal, .sa_flags = SA_SIGINFO };
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(SIGSEGV, &sa, &previous_segv) != 0) goto fail;
+        if (sigaction(SIGTRAP, &sa, &previous_trap) != 0) {
+            sigaction(SIGSEGV, &previous_segv, NULL);
+            goto fail;
+        }
+        veh_installed = 1;
+    }
+    /* Compact ordering: first is inserted at front; duplicates disallowed. */
+    int n = 0;
+    while (n < VEH_SLOTS && atomic_load(&veh[n])) {
+        if (atomic_load(&veh[n]) == fn) goto fail;
+        ++n;
+    }
+    if (n == VEH_SLOTS) goto fail;
+    if (first) {
+        for (int i = n; i > 0; --i) atomic_store(&veh[i], atomic_load(&veh[i-1]));
+        n = 0;
+    }
+    atomic_store(&veh[n], fn);
+    pthread_mutex_unlock(&veh_lock);
+    return (PVOID)fn;
+fail:
+    pthread_mutex_unlock(&veh_lock);
+    return NULL;
+}
+ULONG RemoveVectoredExceptionHandler(PVOID handle)
+{
+    ULONG found = 0;
+    pthread_mutex_lock(&veh_lock);
+    for (int i = 0; i < VEH_SLOTS; ++i) {
+        if ((PVOID)atomic_load(&veh[i]) != handle || !handle) continue;
+        for (int j = i; j < VEH_SLOTS-1; ++j) atomic_store(&veh[j], atomic_load(&veh[j+1]));
+        atomic_store(&veh[VEH_SLOTS-1], NULL);
+        found = 1;
+        break;
+    }
+    if (veh_installed && !atomic_load(&veh[0])) {
+        sigaction(SIGSEGV, &previous_segv, NULL);
+        sigaction(SIGTRAP, &previous_trap, NULL);
+        veh_installed = 0;
+    }
+    pthread_mutex_unlock(&veh_lock);
+    return found;
+}
+#else
 PVOID AddVectoredExceptionHandler(ULONG First, PVECTORED_EXCEPTION_HANDLER Handler)
-{ (void)First; (void)Handler; return NULL; }   /* TODO: wire to sigaction */
-ULONG RemoveVectoredExceptionHandler(PVOID h) { (void)h; return 1; }
+{ (void)First; (void)Handler; return NULL; }
+ULONG RemoveVectoredExceptionHandler(PVOID h) { (void)h; return 0; }
+#endif
 
 #endif /* !_WIN32 */

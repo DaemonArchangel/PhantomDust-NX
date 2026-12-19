@@ -811,11 +811,125 @@ void xbox_FramebufferWindowStart(void)
 }
 
 #else
+/* POSIX reference framebuffer. NV2A still rasterizes in guest RAM; the
+ * presentation layer simply uploads completed frames using SDL2. No SDL
+ * renderer or window calls ever occur on the guest's device worker. */
+#include <SDL.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include "../kernel/xbox_memory_layout.h"
+#include "../kernel/kernel.h"
+
+#define FB_W 640u
+#define FB_H 480u
+static pthread_mutex_t fb_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t frame[FB_W * FB_H];
+static unsigned serial;
+static atomic_int fb_requested;
+static atomic_uchar keys[256];
+
 void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch) { (void)fb_va; (void)pitch; }
-void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch) { (void)fb_va; (void)pitch; }
-void xbox_FramebufferWindowStart(void) {}
-int xbox_FramebufferKeyDown(int vk) { (void)vk; return 0; }
+void xbox_FramebufferWindowPresent(uint32_t va, uint32_t pitch)
+{
+    if (!atomic_load(&fb_requested) || !va) return;
+    /* NV2A reference path emits a 640x480 XRGB or RGB565 surface.
+     * Reject out-of-range buffers rather than reading beyond guest RAM. */
+    uint64_t end_limit = va >= XBOX_CONTIG_BASE && va < XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE ?
+        (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE : g_xbox_total_ram;
+    unsigned bpp = pitch == FB_W * 2 ? 2 : pitch >= FB_W * 4 ? 4 : 0;
+    if (!bpp || (uint64_t)va + (uint64_t)pitch * (FB_H-1) + FB_W*bpp > end_limit)
+        return;
+    const uint8_t *src = (const uint8_t *)((uintptr_t)xbox_GetMemoryOffset() + va);
+    pthread_mutex_lock(&fb_lock);
+    for (unsigned y = 0; y < FB_H; ++y) {
+        const uint8_t *row = src + (size_t)y * pitch;
+        uint32_t *dst = frame + y*FB_W;
+        if (bpp == 4) memcpy(dst, row, FB_W*4);
+        else for (unsigned x = 0; x < FB_W; ++x) {
+            uint16_t v; memcpy(&v, row+x*2, 2);
+            dst[x] = ((v>>11)&31)*255/31 << 16 | ((v>>5)&63)*255/63 << 8 | (v&31)*255/31;
+        }
+    }
+    ++serial;
+    pthread_mutex_unlock(&fb_lock);
+}
+void xbox_FramebufferWindowStart(void)
+{
+    if (getenv("RECOMP_FB_WINDOW")) atomic_store(&fb_requested, 1);
+}
+int xbox_FramebufferKeyDown(int vk) { return vk >= 0 && vk < 256 ? atomic_load(&keys[vk]) : 0; }
 void xbox_FramebufferTakeMouse(int *dx, int *dy) { *dx = 0; *dy = 0; }
 void xbox_FramebufferWindowSetTitle(const uint16_t *n, int m) { (void)n; (void)m; }
 void xbox_FramebufferWindowFrameStats(uint32_t draws) { (void)draws; }
+int xbox_FramebufferDumpBmp(const char *path)
+{
+    pthread_mutex_lock(&fb_lock);
+    SDL_Surface *s = SDL_CreateRGBSurfaceWithFormatFrom(frame, FB_W, FB_H, 32, FB_W*4, SDL_PIXELFORMAT_RGB888);
+    int ok = s && serial && SDL_SaveBMP(s, path) == 0;
+    if (s) SDL_FreeSurface(s);
+    pthread_mutex_unlock(&fb_lock);
+    return ok;
+}
+
+static int vk_for(SDL_Keycode k)
+{
+    if (k >= SDLK_a && k <= SDLK_z) return 'A' + k - SDLK_a;
+    if (k >= SDLK_0 && k <= SDLK_9) return (int)k;
+    switch (k) {
+    case SDLK_RETURN: return 0x0d; case SDLK_ESCAPE: return 0x1b;
+    case SDLK_BACKSPACE: return 8; case SDLK_SPACE: return 32;
+    case SDLK_TAB: return 9; case SDLK_LEFT: return 0x25;
+    case SDLK_UP: return 0x26; case SDLK_RIGHT: return 0x27;
+    case SDLK_DOWN: return 0x28; case SDLK_LSHIFT: case SDLK_RSHIFT: return 0x10;
+    default: return -1;
+    }
+}
+
+int xbox_FramebufferPosixRun(const atomic_int *done)
+{
+    SDL_Window *w = SDL_CreateWindow("Phantom Dust - native POSIX prototype",
+        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 800,
+        SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+    if (!w) { fprintf(stderr, "[SDL] %s\n", SDL_GetError()); return 1; }
+    SDL_Renderer *r = SDL_CreateRenderer(w, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (!r) r = SDL_CreateRenderer(w, -1, SDL_RENDERER_SOFTWARE);
+    SDL_Texture *t = r ? SDL_CreateTexture(r, SDL_PIXELFORMAT_RGB888, SDL_TEXTUREACCESS_STREAMING, FB_W, FB_H) : NULL;
+    if (!t) { fprintf(stderr, "[SDL] %s\n", SDL_GetError()); SDL_DestroyRenderer(r); SDL_DestroyWindow(w); return 1; }
+    SDL_RenderSetLogicalSize(r, FB_W, FB_H);
+    unsigned seen = 0;
+    int quit = 0;
+    while (!quit && !atomic_load_explicit(done, memory_order_acquire)) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_QUIT) quit = 1;
+            if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST)
+                for (int i = 0; i < 256; ++i) atomic_store(&keys[i], 0);
+            if (ev.type == SDL_KEYDOWN || ev.type == SDL_KEYUP) {
+                int vk = vk_for(ev.key.keysym.sym);
+                if (vk >= 0) atomic_store(&keys[vk], ev.type == SDL_KEYDOWN);
+                if (ev.type == SDL_KEYDOWN && ev.key.keysym.sym == SDLK_F11)
+                    SDL_SetWindowFullscreen(w, (SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN_DESKTOP) ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+            }
+        }
+        pthread_mutex_lock(&fb_lock);
+        if (serial != seen) {
+            SDL_UpdateTexture(t, NULL, frame, FB_W * 4);
+            seen = serial;
+            if (seen == 1) fprintf(stderr, "[SDL] first completed guest framebuffer\n");
+        }
+        pthread_mutex_unlock(&fb_lock);
+        SDL_SetRenderDrawColor(r, 0, 0, 0, 255);
+        SDL_RenderClear(r);
+        if (seen) SDL_RenderCopy(r, t, NULL, NULL);
+        SDL_RenderPresent(r);
+        SDL_Delay(2);
+    }
+    SDL_DestroyTexture(t);
+    SDL_DestroyRenderer(r);
+    SDL_DestroyWindow(w);
+    return 0;
+}
 #endif

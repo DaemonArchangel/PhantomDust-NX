@@ -341,7 +341,11 @@ void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
 
     /* Try XAudio2 first (lower latency) */
     if (xa2_init()) {
+        #ifdef _WIN32
         fprintf(stderr, "[APU] Using XAudio2 audio backend\n");
+#else
+        fprintf(stderr, "[APU] Using SDL2 audio backend\n");
+#endif
         return;
     }
     fprintf(stderr, "[APU] XAudio2 unavailable, falling back to waveOut\n");

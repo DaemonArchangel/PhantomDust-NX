@@ -2637,7 +2637,7 @@ static void draw_primitive(void)
     {   /* RECOMP_HW_TEXDBG (armed by presdbg.flag): every draw attempt, including empty ones */
         static int dbg = -1, armed; static unsigned n;
         if (dbg < 0) dbg = getenv("RECOMP_HW_TEXDBG") ? 1 : 0;
-        if (dbg && (++n & 15u) == 0) armed = GetFileAttributesA("presdbg.flag") != INVALID_FILE_ATTRIBUTES;
+        if (dbg && (++n & 15u) == 0) { FILE *flag = fopen("presdbg.flag", "rb"); armed = flag != NULL; if (flag) fclose(flag); }
         if (dbg && armed) fprintf(stderr, "  [DRW] flips=%u prim=%u idx=%u tex0=%08X valid=%d%c", (unsigned)s_gpu.flips, (unsigned)s_gpu.prim, (unsigned)s_gpu.idx_count, (unsigned)s_gpu.texs[0].offset, (int)s_gpu.texs[0].valid, 10);
     }
     if (!s_gpu.prim || !s_gpu.idx_count)
@@ -2673,7 +2673,7 @@ static void draw_primitive(void)
         {   /* RECOMP_HW_TEXDBG (armed by presdbg.flag): what the batch did */
             static int dbg = -1, armed; static unsigned n;
             if (dbg < 0) dbg = getenv("RECOMP_HW_TEXDBG") ? 1 : 0;
-            if (dbg && (++n & 15u) == 0) armed = GetFileAttributesA("presdbg.flag") != INVALID_FILE_ATTRIBUTES;
+            if (dbg && (++n & 15u) == 0) { FILE *flag = fopen("presdbg.flag", "rb"); armed = flag != NULL; if (flag) fclose(flag); }
             if (dbg && armed) fprintf(stderr, "  [DRW2] xf_mode=%u surf=%08X pitch=%u fmt=%08X clip=%ux%u+%u+%u tris+=%u hw=%d scrn=%d untransformed=%u%c",
                     (unsigned)s_gpu.xf_mode, (unsigned)s_gpu.color_offset, (unsigned)s_gpu.pitch, (unsigned)s_gpu.format,
                     (unsigned)s_gpu.clip_w, (unsigned)s_gpu.clip_h, (unsigned)s_gpu.clip_x, (unsigned)s_gpu.clip_y,
@@ -3419,6 +3419,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         /* And this is a completed swap, which is what a title's own swap
          * counter counts -- see xbox_Nv2aFrameCounterFlip. */
         xbox_Nv2aFrameCounterFlip();
+        #ifdef _WIN32
         if (hw_active()) {                        /* RE-SoT: host GPU presents */
             extern void xbox_FramebufferWindowFrameStats(uint32_t);
             static uint64_t draws_at_flip;
@@ -3427,6 +3428,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             hw_flip();
             return;
         }
+        #endif
         /* Hand the window a copy of the frame just finished.
          *
          * The buffer the title has finished is the one the last batch drew

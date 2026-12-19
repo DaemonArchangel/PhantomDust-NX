@@ -15,7 +15,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "xbox_winnt.h"
+#endif
 
 #include "mmio_decode.h"
 
@@ -52,10 +56,10 @@ static int run(const uint8_t *code, size_t len, CONTEXT *ctx)
     int r;
     memset(&dev, 0, sizeof dev);
     dev.next_read = 0;
-    ctx->Rip = (DWORD64)(uintptr_t)code;
+    ctx->Rip = (uint64_t)(uintptr_t)code;
     r = mmio_emulate(ctx, 0x54, NULL, t_read, t_write);
     if (r) {
-        uint64_t advanced = ctx->Rip - (DWORD64)(uintptr_t)code;
+        uint64_t advanced = ctx->Rip - (uint64_t)(uintptr_t)code;
         if (advanced != len) {
             printf("FAIL: Rip advanced %llu, instruction is %llu bytes\n",
                    (unsigned long long)advanced, (unsigned long long)len);
@@ -90,7 +94,7 @@ int main(void)
     { const uint8_t c[] = { 0x8B, 0x08 };
       ctx.Rcx = 0xFFFFFFFFFFFFFFFFULL;
       memset(&dev, 0, sizeof dev);
-      ctx.Rip = (DWORD64)(uintptr_t)c;
+      ctx.Rip = (uint64_t)(uintptr_t)c;
       dev.next_read = 0x12345678;
       CHECK("mov r,r/m handled", mmio_emulate(&ctx, 0x54, NULL, t_read, t_write));
       CHECK_U64("32-bit read clears high half", ctx.Rcx, 0x12345678ULL); }
@@ -103,7 +107,7 @@ int main(void)
     /* movzx eax, byte [rax] -- 0F B6 00 */
     { const uint8_t c[] = { 0x0F, 0xB6, 0x00 };
       memset(&dev, 0, sizeof dev);
-      ctx.Rip = (DWORD64)(uintptr_t)c;
+      ctx.Rip = (uint64_t)(uintptr_t)c;
       ctx.Rax = 0xFFFFFFFFFFFFFFFFULL;
       dev.next_read = 0x00000091;
       CHECK("movzx r32,r/m8 handled",
@@ -114,14 +118,14 @@ int main(void)
      * spins on jz/jnz off this. */
     { const uint8_t c[] = { 0x85, 0x08 };
       memset(&dev, 0, sizeof dev);
-      ctx.Rip = (DWORD64)(uintptr_t)c;
+      ctx.Rip = (uint64_t)(uintptr_t)c;
       ctx.Rcx = 0x00000001; ctx.EFlags = 0;
       dev.next_read = 0x00000001;
       mmio_emulate(&ctx, 0x54, NULL, t_read, t_write);
       CHECK("test bit set -> ZF clear", (ctx.EFlags & 0x40) == 0);
 
       memset(&dev, 0, sizeof dev);
-      ctx.Rip = (DWORD64)(uintptr_t)c;
+      ctx.Rip = (uint64_t)(uintptr_t)c;
       dev.next_read = 0x00000002;
       mmio_emulate(&ctx, 0x54, NULL, t_read, t_write);
       CHECK("test bit clear -> ZF set", (ctx.EFlags & 0x40) != 0); }
@@ -129,14 +133,14 @@ int main(void)
     /* cmp [rax], ecx -- 39 08. Equal sets ZF; below sets CF. */
     { const uint8_t c[] = { 0x39, 0x08 };
       memset(&dev, 0, sizeof dev);
-      ctx.Rip = (DWORD64)(uintptr_t)c;
+      ctx.Rip = (uint64_t)(uintptr_t)c;
       ctx.Rcx = 0x10; dev.next_read = 0x10; ctx.EFlags = 0;
       mmio_emulate(&ctx, 0x54, NULL, t_read, t_write);
       CHECK("cmp equal -> ZF", (ctx.EFlags & 0x40) != 0);
       CHECK("cmp equal -> no CF", (ctx.EFlags & 0x01) == 0);
 
       memset(&dev, 0, sizeof dev);
-      ctx.Rip = (DWORD64)(uintptr_t)c;
+      ctx.Rip = (uint64_t)(uintptr_t)c;
       ctx.Rcx = 0x20; dev.next_read = 0x10;
       mmio_emulate(&ctx, 0x54, NULL, t_read, t_write);
       CHECK("cmp below -> CF", (ctx.EFlags & 0x01) != 0); }
@@ -146,7 +150,7 @@ int main(void)
      * already had. */
     { const uint8_t c[] = { 0x09, 0x08 };
       memset(&dev, 0, sizeof dev);
-      ctx.Rip = (DWORD64)(uintptr_t)c;
+      ctx.Rip = (uint64_t)(uintptr_t)c;
       ctx.Rcx = 0x0F; dev.next_read = 0xF0;
       mmio_emulate(&ctx, 0x54, NULL, t_read, t_write);
       CHECK_U64("or merges existing bits", dev.val, 0xFF);
@@ -154,7 +158,7 @@ int main(void)
 
     { const uint8_t c[] = { 0x21, 0x08 };
       memset(&dev, 0, sizeof dev);
-      ctx.Rip = (DWORD64)(uintptr_t)c;
+      ctx.Rip = (uint64_t)(uintptr_t)c;
       ctx.Rcx = 0x0F; dev.next_read = 0xFF;
       mmio_emulate(&ctx, 0x54, NULL, t_read, t_write);
       CHECK_U64("and masks existing bits", dev.val, 0x0F); }
@@ -183,12 +187,12 @@ int main(void)
 
     /* And the one that must fail. An unknown opcode reported as handled steps
      * over an instruction nobody decoded. */
-    { const uint8_t c[] = { 0xF7, 0x00, 0x01, 0x00, 0x00, 0x00 };  /* test imm32 */
+    { const uint8_t c[] = { 0xF7, 0x10 };  /* not dword [rax], unsupported */
       memset(&dev, 0, sizeof dev);
-      ctx.Rip = (DWORD64)(uintptr_t)c;
+      ctx.Rip = (uint64_t)(uintptr_t)c;
       CHECK("unknown opcode refused",
             mmio_emulate(&ctx, 0x54, NULL, t_read, t_write) == 0);
-      CHECK("refused leaves Rip alone", ctx.Rip == (DWORD64)(uintptr_t)c); }
+      CHECK("refused leaves Rip alone", ctx.Rip == (uint64_t)(uintptr_t)c); }
 
     if (failures == 0) {
         printf("mmio_decode: ALL PASS\n");

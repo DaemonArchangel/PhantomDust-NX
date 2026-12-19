@@ -80,3 +80,5 @@ __pycache__/
 /bak-profile-*/
 .beads.gate.lock
 dist/
+
+/pd-game-v2/build-linux/
