@@ -14,7 +14,7 @@ jobs:
       - name: Install native development dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build gcc libssl-dev libsdl2-dev libepoxy-dev
+          sudo apt-get install -y cmake ninja-build gcc libssl-dev libsdl2-dev libepoxy-dev libvulkan-dev mesa-vulkan-drivers
       - name: Native x86-64 fault and decoder regression
         run: |
           mkdir -p build-posix
@@ -23,6 +23,13 @@ jobs:
           ulimit -c 0
           build-posix/mmio
           build-posix/mmio-signal
+      - name: POSIX filesystem and Vulkan transfer validation
+        run: |
+          gcc -std=gnu11 -O2 -I xboxrecomp/src -I xboxrecomp/src/kernel pd-game-v2/tests/posix_paths.c xboxrecomp/src/kernel/kernel_path.c -o build-posix/paths
+          build-posix/paths
+          cmake -G Ninja -S xboxrecomp/src/nv2a/vulkan -B build-posix/vulkan -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-posix/vulkan
+          ctest --test-dir build-posix/vulkan --output-on-failure
       - name: Build ELF host with synthetic guest
         run: |
           cmake -G Ninja -S pd-game-v2 -B build-posix/host -DCMAKE_BUILD_TYPE=Release -DPD_POSIX_SMOKE=ON
@@ -42,11 +49,13 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PhantomDust-POSIX-L1-synthetic
+          name: PhantomDust-POSIX-L2-synthetic
           path: |
             build-posix/host/pd_recomp
             build-posix/*.log
             build-posix/mmio
             build-posix/mmio-signal
+            build-posix/paths
+            build-posix/vulkan/nv2a_vk_probe
           if-no-files-found: error
           retention-days: 30

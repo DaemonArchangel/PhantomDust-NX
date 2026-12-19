@@ -1,4 +1,4 @@
-# Native POSIX development (L1)
+# Native POSIX development (L2)
 
 The platform direction is Linux x86-64 first (Steam Deck), with a portable
 POSIX runtime and Vulkan as the shared accelerated NV2A backend. BSD and macOS
@@ -62,3 +62,17 @@ vertex/combiner programs, draw batches and flips, preserving the software
 path as a differential reference. Keep platform surface creation separate
 from device/queue/resource code and avoid relying on proprietary Windows
 graphics APIs, Steam-specific code or Switch-specific features in this core.
+
+L2 adds case-correct resolution for recognized Xbox filesystem mounts (on
+case-sensitive hosts) and a separate surface-independent Vulkan device core.
+The Vulkan probe initializes the instance, chooses a graphics queue, clears
+an offscreen image, copies to staging memory and verifies its pixels after a
+fence. CI uses Mesa's software Vulkan driver; on Deck the same probe selects
+the available Vulkan device. This is not yet connected to NV2A draws or
+presentation. Build the probe with:
+
+```sh
+cmake -S xboxrecomp/src/nv2a/vulkan -B vk-build
+cmake --build vk-build
+./vk-build/nv2a_vk_probe
+```

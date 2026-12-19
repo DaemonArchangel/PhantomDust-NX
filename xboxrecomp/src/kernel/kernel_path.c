@@ -539,6 +539,8 @@ translate:
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <errno.h>
+#include <dirent.h>
+#include <strings.h>
 
 static char s_game_dir[MAX_PATH];
 static char s_save_dir[MAX_PATH];
@@ -607,6 +609,55 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
              s_game_dir, s_save_dir);
 }
 
+/* Xbox paths are ASCII case-insensitive. Resolve existing components
+ * against the real host directory while leaving missing components alone
+ * for creation. Prefer an exact match and reject ambiguous case collisions.
+ * This only walks the guest-relative suffix of a known mounted root. */
+static BOOL posix_case_path(char *out, size_t cap, const char *base, const char *relative)
+{
+    size_t len = strlen(base);
+    if (!cap || len >= cap) return FALSE;
+    memcpy(out, base, len + 1);
+    const char *p = relative;
+    while (*p) {
+        while (*p == '/') ++p;
+        if (!*p) break;
+        size_t n = strcspn(p, "/");
+        if (n == 1 && p[0] == '.') { p += n; continue; }
+        if (n == 2 && p[0] == '.' && p[1] == '.') return FALSE;
+        if (len + n + 2 > cap) return FALSE;
+        char name[MAX_PATH], chosen[MAX_PATH];
+        if (n >= sizeof name) return FALSE;
+        memcpy(name, p, n); name[n] = 0;
+        size_t parent_len = len;
+        if (!len || out[len-1] != '/') out[len++] = '/';
+        memcpy(out + len, name, n + 1);
+        struct stat st;
+        if (lstat(out, &st) != 0 && errno == ENOENT) {
+            out[parent_len] = 0;
+            DIR *dir = opendir(parent_len ? out : ".");
+            unsigned matches = 0;
+            if (dir) {
+                struct dirent *ent;
+                while ((ent = readdir(dir)) != NULL) {
+                    if (strcasecmp(name, ent->d_name) == 0) {
+                        if (++matches == 1) snprintf(chosen, sizeof chosen, "%s", ent->d_name);
+                    }
+                }
+                closedir(dir);
+            }
+            if (matches > 1) return FALSE;
+            if (matches == 1) { n = strlen(chosen); memcpy(name, chosen, n + 1); }
+            if (len > parent_len) out[parent_len] = '/';
+            if (len + n + 1 > cap) return FALSE;
+            memcpy(out + len, name, n + 1);
+        }
+        len += n;
+        p += strcspn(p, "/");
+    }
+    return TRUE;
+}
+
 BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, DWORD buf_size)
 {
     const char* remainder = NULL;
@@ -646,23 +697,17 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
 translate:
     {
         char remainder_posix[MAX_PATH];
-        snprintf(remainder_posix, sizeof(remainder_posix), "%s", remainder);
+        if (snprintf(remainder_posix, sizeof(remainder_posix), "%s", remainder) >= (int)sizeof remainder_posix) return FALSE;
 
         /* Xbox paths use backslashes -> POSIX slashes. */
         for (char* p = remainder_posix; *p; p++)
             if (*p == '\\') *p = '/';
 
-        if (sub_dir) {
-            snprintf(host_path_buf, buf_size, "%s%s/%s",
-                     base_dir, sub_dir, remainder_posix);
-
-            /* Ensure the save directory tree exists. */
-            char dir_path[MAX_PATH];
-            snprintf(dir_path, sizeof(dir_path), "%s%s", base_dir, sub_dir);
-            mkdir_p(dir_path);
-        } else {
-            snprintf(host_path_buf, buf_size, "%s/%s", base_dir, remainder_posix);
-        }
+        char mounted[MAX_PATH];
+        int n = snprintf(mounted, sizeof mounted, "%s%s", base_dir, sub_dir ? sub_dir : "");
+        if (n < 0 || n >= (int)sizeof mounted) return FALSE;
+        if (sub_dir) mkdir_p(mounted);
+        if (!posix_case_path(host_path_buf, buf_size, mounted, remainder_posix)) return FALSE;
 
         {
             size_t n = strlen(host_path_buf);
