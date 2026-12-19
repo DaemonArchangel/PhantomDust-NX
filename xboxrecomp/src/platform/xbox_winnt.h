@@ -155,16 +155,14 @@ typedef void              *HWND, *HDC, *HBITMAP, *HICON, *HMENU, *HCURSOR;
 
 /* Host register snapshot for the Linux x86-64 synchronous fault bridge.
  * This is populated from ucontext_t, not a guest x86 register file. */
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__x86_64__)
 typedef struct {
     uint64_t Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi;
     uint64_t R8, R9, R10, R11, R12, R13, R14, R15, Rip;
     uint64_t EFlags;
 } CONTEXT, *PCONTEXT;
-#elif defined(__linux__)
-typedef struct { uint64_t EFlags; } CONTEXT, *PCONTEXT;
 #else
-typedef void *PCONTEXT;
+typedef struct { uint64_t EFlags; } CONTEXT, *PCONTEXT;
 #endif
 /* Xbox/UTF-16 wide char is 16-bit, unlike the 32-bit Linux wchar_t. */
 typedef uint16_t           WCHAR, *PWCHAR, *LPWSTR, *PWSTR;

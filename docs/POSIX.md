@@ -1,4 +1,4 @@
-# Native POSIX development (L2)
+# Native POSIX development (L3)
 
 The platform direction is Linux x86-64 first (Steam Deck), with a portable
 POSIX runtime and Vulkan as the shared accelerated NV2A backend. BSD and macOS
@@ -76,3 +76,11 @@ cmake -S xboxrecomp/src/nv2a/vulkan -B vk-build
 cmake --build vk-build
 ./vk-build/nv2a_vk_probe
 ```
+
+L3 packages a developer bundle containing only generic runtime libraries,
+a native launcher object, and the pinned Capstone wheel. On x86-64 Linux
+with GCC and the SDL2, epoxy and OpenSSL 3 runtime libraries installed,
+extract it and use `bash build-linux-bundle.sh /path/to/bundle /path/to/extracted`
+from the matching source commit. That performs local translation and linking
+without needing CMake or root access. This is a Linux-specific build helper,
+not a runtime dependency or a substitute for the portable CMake build.

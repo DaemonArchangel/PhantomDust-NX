@@ -45,11 +45,25 @@ jobs:
           grep -F '[BOOT] init-only: kernel and dispatch initialized' build-posix/init.log
           timeout 45s build-posix/host/pd_recomp --game-dir build-posix/game --save-dir build-posix/saves --headless 2>&1 | tee build-posix/entry.log
           grep -F '[SMOKE] synthetic guest entry reached' build-posix/entry.log
+      - name: Package asset-free native developer bundle
+        run: |
+          mkdir -p build-posix/dev-bundle/lib build-posix/dev-bundle/python
+          find build-posix/host/xboxrecomp -name '*.a' -exec cp -f {} build-posix/dev-bundle/lib/ \;
+          cp build-posix/host/CMakeFiles/pd_recomp.dir/src/main_posix.c.o build-posix/dev-bundle/main_posix.o
+          python3 -m pip download --only-binary=:all: --no-deps capstone==5.0.9 -d build-posix/dev-bundle/python
+          git rev-parse HEAD > build-posix/dev-bundle/source-commit.txt
+      - name: Upload native developer bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhantomDust-POSIX-dev-bundle
+          path: build-posix/dev-bundle
+          if-no-files-found: error
+          retention-days: 30
       - name: Upload native diagnostic ELF and logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PhantomDust-POSIX-L2-synthetic
+          name: PhantomDust-POSIX-L3-synthetic
           path: |
             build-posix/host/pd_recomp
             build-posix/*.log
