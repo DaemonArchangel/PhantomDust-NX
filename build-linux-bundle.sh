@@ -26,6 +26,8 @@ PY
 gen="$root/pd-game-v2/src/recomp/gen"
 "$python" "$root/tools/pipeline/pd_pipeline.py" --xbe "$game/default.xbe" --work "$work/analysis" --gen "$gen" --if-stale
 mkdir -p "$work/obj"
+# Stale object files from a previous translation must not enter the link.
+rm -f "$work/obj/"*.o
 export PD_BUNDLE_CC="${CC:-cc}" PD_BUNDLE_OPT="${PD_OPT:--O1}" PD_BUNDLE_ROOT="$root" PD_BUNDLE_WORK="$work"
 printf '%s\0' "$gen"/*.c "$root/pd-game-v2/src/recomp_manual.c" | xargs -0 -n1 -P "${PD_JOBS:-$(getconf _NPROCESSORS_ONLN)}" bash -c '
     f="$1"

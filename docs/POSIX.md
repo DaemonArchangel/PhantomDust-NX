@@ -1,4 +1,4 @@
-# Native POSIX development (L3)
+# Native POSIX development (L4)
 
 The platform direction is Linux x86-64 first (Steam Deck), with a portable
 POSIX runtime and Vulkan as the shared accelerated NV2A backend. BSD and macOS
@@ -84,3 +84,8 @@ extract it and use `bash build-linux-bundle.sh /path/to/bundle /path/to/extracte
 from the matching source commit. That performs local translation and linking
 without needing CMake or root access. This is a Linux-specific build helper,
 not a runtime dependency or a substitute for the portable CMake build.
+
+L4 enables the guest function-entry ring during bring-up and prints host RIP,
+the executable main address, fault VA, guest registers and recent indirect
+calls with async-signal-safe output on unhandled MMIO/access violations.
+Disable function-entry tracing for performance work with RECOMP_FN_WATCH=0.

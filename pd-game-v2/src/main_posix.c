@@ -30,10 +30,26 @@ extern void xbox_GuestKeSetEvent(uint32_t);
 extern void xbox_EnableGuestEvent(uint32_t);
 extern int xbox_FramebufferPosixRun(const atomic_int *done);
 
+extern volatile uint32_t g_icall_trace[16], g_icall_trace_idx;
+int main(int argc, char **argv);
 volatile int g_fn_watch_on;
 volatile int g_pd_hub_req, g_pd_hook_va;
 int g_fps60;
-void recomp_fn_watch_hit(uint32_t va) { (void)va; }
+static RECOMP_TLS uint32_t trace[32], trace_pos;
+void recomp_fn_watch_hit(uint32_t va) { trace[trace_pos++ & 31] = va; }
+
+/* Handler output avoids stdio, allocation and symbol APIs. Main's address
+ * allows offline symbol resolution for PIE executables with ASLR. */
+static void fault_word(const char *label, uint64_t value)
+{
+    char out[64];
+    size_t n = 0;
+    while (*label && n < sizeof(out)-20) out[n++] = *label++;
+    out[n++] = '0'; out[n++] = 'x';
+    for (int i = 60; i >= 0; i -= 4) out[n++] = "0123456789ABCDEF"[(value >> i) & 15];
+    out[n++] = '\n';
+    (void)write(STDERR_FILENO, out, n);
+}
 
 static atomic_int guest_done;
 static int guest_status;
@@ -70,6 +86,22 @@ static LONG CALLBACK device_fault(PEXCEPTION_POINTERS ep)
      * the full stack for unsupported faults. */
     static const char msg[] = "[PD POSIX] unhandled memory fault (inspect native core/backtrace)\n";
     (void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
+    fault_word("[CRASH] native RIP=", ep->ContextRecord->Rip);
+    fault_word("[CRASH] native main=", (uintptr_t)&main);
+    fault_word("[CRASH] host address=", at);
+    fault_word("[CRASH] guest offset=", at - base);
+    fault_word("[CRASH] access=", ep->ExceptionRecord->ExceptionInformation[0]);
+    fault_word("eax=", g_eax); fault_word("ebx=", g_ebx);
+    fault_word("ecx=", g_ecx); fault_word("edx=", g_edx);
+    fault_word("esi=", g_esi); fault_word("edi=", g_edi); fault_word("esp=", g_esp);
+    for (unsigned i=0; i<32; ++i) {
+        uint32_t v = trace[(trace_pos+i)&31];
+        if (v) fault_word("recent guest entry=", v);
+    }
+    for (unsigned i=0; i<16; ++i) {
+        uint32_t v = g_icall_trace[(g_icall_trace_idx+i)&15];
+        if (v) fault_word("recent ICALL=", v);
+    }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 #endif
@@ -152,6 +184,7 @@ static void *guest_main(void *unused)
     xbox_OhciInit();
     xbox_EnableGuestEvent(0x002532A8u + 0x1A4u);
     g_nv2a_swm_hook = swm_hook;
+    g_fn_watch_on = getenv("RECOMP_FN_WATCH") && atoi(getenv("RECOMP_FN_WATCH"));
     xbox_WatchdogStart();
     fprintf(stderr, "[BOOT] entering translated guest code, ESP=%08X\n", g_esp);
     xbe_entry_point();
@@ -196,6 +229,7 @@ int main(int argc, char **argv)
     default_env("RECOMP_USB", "1");
     default_env("RECOMP_USB_PADS", "1");
     default_env("RECOMP_WATCHDOG_SECS", "30");
+    default_env("RECOMP_FN_WATCH", "1");
     if (!headless) default_env("RECOMP_FB_WINDOW", "1");
     fprintf(stderr, "[BOOT] Phantom Dust native POSIX prototype (software NV2A reference)\n");
     if (!headless && SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0) {
