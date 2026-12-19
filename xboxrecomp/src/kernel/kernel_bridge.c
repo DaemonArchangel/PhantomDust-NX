@@ -6613,7 +6613,7 @@ static void ke_shadow_remove(uint32_t guest_va)
     LeaveCriticalSection(&g_ke_shadow_cs);
 }
 
-/* Events a title initialises itself (RECOMP_TITLE_KEVENTS=1, off by default).
+/* Events a title initialises itself (on by default on desktop POSIX).
  *
  * Shadows are made by KeInitializeEvent, but XDK code can build a KEVENT by
  * writing its header directly: one title (T()NY) does not even import
@@ -6641,7 +6641,13 @@ static HANDLE ke_guest_event(uint32_t guest_va, int *type)
 
     if (enabled < 0) {
         const char *e = getenv("RECOMP_TITLE_KEVENTS");
+#if !defined(_WIN32) && !defined(__SWITCH__)
+        /* POSIX host handles are native pointers. Never pass valid guest-built
+         * KEVENTs through as raw handles just because the option is absent. */
+        enabled = !e || *e == '1';
+#else
         enabled = e && *e == '1';
+#endif
     }
     if (!enabled) {   /* off globally: only the objects a title registered with xbox_EnableGuestEvent */
         int k, reg = 0;

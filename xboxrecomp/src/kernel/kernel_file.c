@@ -23,6 +23,7 @@
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <unistd.h>
+#include <strings.h>
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -1130,6 +1131,18 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     if (!xbox_path || !xbox_translate_path(xbox_path, host_path, MAX_PATH)) {
         xbox_log(XBOX_LOG_ERROR, XBOX_LOG_FILE, "NtCreateFile: path translation failed");
         return STATUS_OBJECT_PATH_NOT_FOUND;
+    }
+
+    /* Volume-space queries open a synthetic partition as a directory. */
+    if (CreateOptions & XBOX_FILE_DIRECTORY_FILE) {
+        const char *prefix = "\\Device\\Harddisk0\\Partition";
+        size_t n = strlen(prefix);
+        if (!strncasecmp(xbox_path, prefix, n) &&
+            xbox_path[n] >= '0' && xbox_path[n] <= '5' &&
+            (!xbox_path[n+1] || ((xbox_path[n+1]=='\\' || xbox_path[n+1]=='/') && !xbox_path[n+2]))) {
+            char *slash = strrchr(host_path, '/');
+            if (slash && slash != host_path) *slash = 0;
+        }
     }
 
     int fd;

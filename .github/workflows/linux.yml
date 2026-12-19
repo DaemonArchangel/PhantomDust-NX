@@ -63,7 +63,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PhantomDust-POSIX-L3-synthetic
+          name: PhantomDust-POSIX-L5-synthetic
           path: |
             build-posix/host/pd_recomp
             build-posix/*.log

@@ -33,9 +33,29 @@ int main(void) {
     if (!same("U:\\slot.sav", output)) return 5;
     if (xbox_translate_path("D:\\..\\escape", output, sizeof output)) return 6;
     if (xbox_translate_path("D:\\long_name", output, 3)) return 7;
+    snprintf(output, sizeof output, "%s/Saves/Partition0.img", root);
+    if (!same("\\Device\\Harddisk0\\partition0", output)) return 8;
+    FILE *disk = fopen(output, "rb");
+    char magic[16];
+    if (!disk || fseek(disk, 0x800, SEEK_SET) || fread(magic, 1, 16, disk) != 16 ||
+        memcmp(magic, "****PARTINFO****", 16)) return 9;
+    fclose(disk);
+    snprintf(output, sizeof output, "%s/Saves/Partition3.img", root);
+    struct stat st;
+    if (stat(output, &st) || st.st_size != (off_t)0x00177000*512) return 10;
+    snprintf(output, sizeof output, "%s/Saves/TitleData", root);
+    if (!same("\\Device\\Harddisk0\\partition1\\TDATA", output)) return 11;
+    snprintf(output, sizeof output, "%s/Saves/UserData/slot.sav", root);
+    if (!same("\\Device\\Harddisk0\\Partition1\\UDATA\\slot.sav", output)) return 12;
+    for (int i=0; i<6; ++i) {
+        snprintf(output, sizeof output, "%s/Saves/Partition%d.img", root, i); unlink(output);
+    }
     unlink(file); rmdir(dir);
     snprintf(output, sizeof output, "%s/Saves/UserData", root);
-    rmdir(output); rmdir(save); rmdir(root);
-    puts("POSIX paths: case-folded disc lookup, missing file, save path, bounds PASS");
+    rmdir(output);
+    const char *subs[] = {"TitleData","Cache","SystemData"};
+    for (int i=0; i<3; ++i) { snprintf(output, sizeof output, "%s/Saves/%s",root,subs[i]); rmdir(output); }
+    rmdir(save); rmdir(root);
+    puts("POSIX paths: case-folded disc lookup, missing file, save path, sparse disk geometry, bounds PASS");
     return 0;
 }

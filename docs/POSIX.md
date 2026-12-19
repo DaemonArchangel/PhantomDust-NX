@@ -1,4 +1,4 @@
-# Native POSIX development (L4)
+# Native POSIX development (L5)
 
 The platform direction is Linux x86-64 first (Steam Deck), with a portable
 POSIX runtime and Vulkan as the shared accelerated NV2A backend. BSD and macOS
@@ -89,3 +89,19 @@ L4 enables the guest function-entry ring during bring-up and prints host RIP,
 the executable main address, fault VA, guest registers and recent indirect
 calls with async-signal-safe output on unhandled MMIO/access violations.
 Disable function-entry tracing for performance work with RECOMP_FN_WATCH=0.
+
+L5 implements sparse virtual Xbox partition files in the save directory, the
+retail partition table at sector 4 and volume-directory queries; title/user
+data are routed into that directory rather than the extracted disc. Desktop
+POSIX enables lazy host-event shadows for guest-built KEVENT headers by
+default (override RECOMP_TITLE_KEVENTS=0 for investigations). This resolves a
+native fault in the first graphics interrupt during retail startup.
+
+The retail XBE-only headless test reached NV2A DMA processing and attempted
+to read disc content (system/dbfont.ddx, system/spec77.ddx, sound/DSP_Menu.bin,
+sound/common.bin, setup/soundparam.dat). Those files were absent from the test
+input, and a subsequent guest-memory fault remains to be investigated with a
+complete extracted disc. The retail game has not booted to its menu yet.
+Use a complete extracted copy for the first hardware diagnostic, and collect
+latest.out/latest.err from play-linux.sh after the run. No proprietary XBE,
+translated code or asset files belong in the public CI artifacts.

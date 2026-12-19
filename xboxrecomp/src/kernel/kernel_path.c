@@ -541,6 +541,7 @@ translate:
 #include <errno.h>
 #include <dirent.h>
 #include <strings.h>
+#include <fcntl.h>
 
 static char s_game_dir[MAX_PATH];
 static char s_save_dir[MAX_PATH];
@@ -575,6 +576,67 @@ static void mkdir_p(const char* path)
         xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "mkdir %s: %s", tmp, strerror(errno));
 }
 
+/* Same synthetic Xbox disk geometry as the Win32 implementation, backed
+ * only by files inside the title's save directory. Sparse ftruncate avoids
+ * allocating gigabytes. Never access a host block device. */
+static const uint32_t partition_sectors[6] = {
+    0x009C4800u, 0x00465400u, 0x000FA000u, 0x00177000u, 0x00177000u, 0x00177000u
+};
+static void put_le32(uint8_t *p, uint32_t v)
+{
+    for (unsigned i=0; i<4; ++i) p[i] = (uint8_t)(v >> (8*i));
+}
+static BOOL partition_path(int part, char *out, size_t cap)
+{
+    int n = snprintf(out, cap, "%s/Partition%d.img", s_save_dir, part);
+    return n >= 0 && (size_t)n < cap;
+}
+static BOOL partition_device(const char *path, int *part)
+{
+    int n = match_prefix(path, "\\Device\\Harddisk0\\Partition");
+    if (!n || path[n] < '0' || path[n] > '5') return FALSE;
+    *part = path[n++] - '0';
+    if (path[n] == '\\' || path[n] == '/') ++n;
+    return !path[n];
+}
+static void init_partitions(void)
+{
+    static const char *subs[] = { "TitleData", "UserData", "Cache", "SystemData" };
+    char path[MAX_PATH];
+    mkdir_p(s_save_dir);
+    for (unsigned i=0; i<sizeof subs/sizeof subs[0]; ++i) {
+        int n = snprintf(path, sizeof path, "%s/%s", s_save_dir, subs[i]);
+        if (n >= 0 && n < (int)sizeof path) mkdir_p(path);
+    }
+    static const struct { const char *name; unsigned start, part; } entries[] = {
+        {"XBOX_PART_X",0x00000400,3}, {"XBOX_PART_Y",0x00177400,4},
+        {"XBOX_PART_Z",0x002EE400,5}, {"XBOX_PART_C",0x00465400,2},
+        {"XBOX_PART_E",0x0055F400,1}
+    };
+    uint8_t sector[512] = {0};
+    memcpy(sector, "****PARTINFO****", 16);
+    for (unsigned i=0; i<sizeof entries/sizeof entries[0]; ++i) {
+        uint8_t *e = sector + 48 + i*32;
+        memset(e, ' ', 16); memcpy(e, entries[i].name, strlen(entries[i].name));
+        put_le32(e+16, 0x80000000u);
+        put_le32(e+20, entries[i].start);
+        put_le32(e+24, partition_sectors[entries[i].part]);
+    }
+    for (int p=0; p<6; ++p) {
+        if (!partition_path(p, path, sizeof path)) continue;
+        int fd = open(path, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
+        if (fd < 0) { xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "partition image %s: %s", path, strerror(errno)); continue; }
+        struct stat st;
+        off_t size = p ? (off_t)partition_sectors[p]*512 : 0xA00;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); continue; }
+        if (st.st_size < size && ftruncate(fd, size) != 0)
+            xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "partition resize %s: %s", path, strerror(errno));
+        if (!p && pwrite(fd, sector, sizeof sector, 0x800) != sizeof sector)
+            xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "partition table write failed: %s", path);
+        close(fd);
+    }
+}
+
 void xbox_path_init(const char* game_dir, const char* save_dir)
 {
     if (game_dir) {
@@ -603,6 +665,7 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
 
     strip_trailing_slash(s_game_dir);
     strip_trailing_slash(s_save_dir);
+    init_partitions();
 
     s_initialized = TRUE;
     xbox_log(XBOX_LOG_INFO, XBOX_LOG_PATH, "Path init: game=%s, save=%s",
@@ -677,6 +740,25 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
             return xbox_translate_path(linked, host_path_buf, buf_size);
     }
 
+    int part;
+    if (partition_device(xbox_path, &part)) {
+        if (!partition_path(part, host_path_buf, buf_size)) return FALSE;
+        if (getenv("RECOMP_PATH_LOG")) fprintf(stderr, "  [PATH] %s -> %s\n", xbox_path, host_path_buf);
+        return TRUE;
+    }
+
+    /* Save metadata belongs under the save root, not the extracted game. */
+    const char *title_root = "\\Device\\Harddisk0\\Partition1\\TDATA";
+    const char *user_root = "\\Device\\Harddisk0\\Partition1\\UDATA";
+    int save_prefix = match_prefix(xbox_path, title_root);
+    if (save_prefix && (!xbox_path[save_prefix] || xbox_path[save_prefix]=='\\' || xbox_path[save_prefix]=='/')) {
+        remainder=xbox_path+save_prefix; base_dir=s_save_dir; sub_dir="/TitleData"; goto translate;
+    }
+    save_prefix = match_prefix(xbox_path, user_root);
+    if (save_prefix && (!xbox_path[save_prefix] || xbox_path[save_prefix]=='\\' || xbox_path[save_prefix]=='/')) {
+        remainder=xbox_path+save_prefix; base_dir=s_save_dir; sub_dir="/UserData"; goto translate;
+    }
+
     for (int i = 0; i < PATH_RULE_COUNT; i++) {
         skip = match_prefix(xbox_path, s_rules[i].prefix);
         if (skip) {
@@ -715,6 +797,8 @@ translate:
                 host_path_buf[--n] = '\0';
         }
 
+        if (g_xbox_path_hook) g_xbox_path_hook(xbox_path);
+        if (getenv("RECOMP_PATH_LOG")) fprintf(stderr, "  [PATH] %s -> %s\n", xbox_path, host_path_buf);
         XBOX_TRACE(XBOX_LOG_PATH, "%s -> %s", xbox_path, host_path_buf);
         return TRUE;
     }
